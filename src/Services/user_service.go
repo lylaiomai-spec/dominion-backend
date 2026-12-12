@@ -2,44 +2,38 @@ package Services
 
 import (
 	"database/sql"
-	"os"
-	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 )
 
-// superuserID is read once from the environment at startup.
-var superuserID = func() int {
-	if v := os.Getenv("SUPERUSER_ID"); v != "" {
-		if id, err := strconv.Atoi(v); err == nil {
-			return id
-		}
-	}
-	return 0
-}()
-
-// IsSuperuser returns true if the currently authenticated user is the superuser.
+// IsSuperuser returns true if the currently authenticated user is the site's superuser.
 func IsSuperuser(c *gin.Context) bool {
-	return superuserID != 0 && GetUserIdFromContext(c) == superuserID
-}
-
-// IsSuperuserID returns true if the given user ID is the superuser.
-func IsSuperuserID(id int) bool {
-	return superuserID != 0 && id == superuserID
+	return SiteFrom(c).IsSuperuserID(GetUserIdFromContext(c))
 }
 
 // UserLocale holds timezone and language for a request's viewer, fetched once per handler.
 type UserLocale struct {
 	TZ   *string
 	Lang string
+	// bundle holds the forum's backend messages; nil means the shipped ones.
+	bundle *i18n.Bundle
+}
+
+// Localizer returns a localizer for the viewer's language over the forum's backend messages.
+func (l UserLocale) Localizer() *i18n.Localizer {
+	bundle := l.bundle
+	if bundle == nil {
+		bundle = shippedBundle
+	}
+	return i18n.NewLocalizer(bundle, l.Lang, "en")
 }
 
 // GetUserLocale fetches interface_timezone and interface_language for a user in one query.
 // Returns nil timezone and "en" language for guests (userID == 0) or on error.
 func GetUserLocale(userID int, db *sql.DB) UserLocale {
-	locale := UserLocale{Lang: "en"}
+	locale := UserLocale{Lang: "en", bundle: siteBundle(db)}
 	if userID == 0 {
 		return locale
 	}
@@ -70,6 +64,9 @@ func GetUserLocaleFromContext(c *gin.Context) UserLocale {
 			return locale
 		}
 	}
+	if site := SiteFrom(c); site != nil {
+		return UserLocale{Lang: "en", bundle: siteBundle(site.DB)}
+	}
 	return UserLocale{Lang: "en"}
 }
 
@@ -91,7 +88,7 @@ func LocalizeTimeForUser(t time.Time, locale UserLocale) string {
 	}
 	local := t.In(loc)
 
-	localizer := NewLocalizer(locale.Lang)
+	localizer := locale.Localizer()
 	dateFormat := localeStr(localizer, "date.format", "2006-01-02")
 	usePm := localeStr(localizer, "date.usePm", "false") == "true"
 	todayWord := localeStr(localizer, "date.today", "")
@@ -144,7 +141,7 @@ func LocalizeDateOnlyForUser(t time.Time, locale UserLocale) string {
 			loc = l
 		}
 	}
-	localizer := NewLocalizer(locale.Lang)
+	localizer := locale.Localizer()
 	dateFormat := localeStr(localizer, "date.format", "2006-01-02")
 	return t.In(loc).Format(dateFormat)
 }

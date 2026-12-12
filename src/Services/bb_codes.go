@@ -49,17 +49,29 @@ func resolveInternalLinkLabel(rawURL, domain string, db *sql.DB) string {
 	path := u.Path
 	var name string
 	if m := viewforumRe.FindStringSubmatch(path); m != nil {
-		db.QueryRow("SELECT name FROM subforums WHERE id = ?", m[1]).Scan(&name)
+		if err := db.QueryRow("SELECT name FROM subforums WHERE id = ?", m[1]).Scan(&name); err != nil {
+			LogDBError(db, "querying subforums", err)
+		}
 	} else if m := loreRe.FindStringSubmatch(path); m != nil {
-		db.QueryRow("SELECT name FROM topics WHERE id = ?", m[1]).Scan(&name)
+		if err := db.QueryRow("SELECT name FROM topics WHERE id = ?", m[1]).Scan(&name); err != nil {
+			LogDBError(db, "querying topics", err)
+		}
 	} else if m := viewtopicRe.FindStringSubmatch(path); m != nil {
-		db.QueryRow("SELECT name FROM topics WHERE id = ?", m[1]).Scan(&name)
+		if err := db.QueryRow("SELECT name FROM topics WHERE id = ?", m[1]).Scan(&name); err != nil {
+			LogDBError(db, "querying topics", err)
+		}
 	} else if m := profileRe.FindStringSubmatch(path); m != nil {
-		db.QueryRow("SELECT username FROM users WHERE id = ?", m[1]).Scan(&name)
+		if err := db.QueryRow("SELECT username FROM users WHERE id = ?", m[1]).Scan(&name); err != nil {
+			LogDBError(db, "querying users", err)
+		}
 	} else if m := characterRe.FindStringSubmatch(path); m != nil {
-		db.QueryRow("SELECT name FROM character_base WHERE id = ?", m[1]).Scan(&name)
+		if err := db.QueryRow("SELECT name FROM character_base WHERE id = ?", m[1]).Scan(&name); err != nil {
+			LogDBError(db, "querying character_base", err)
+		}
 	} else if m := arcRe.FindStringSubmatch(path); m != nil {
-		db.QueryRow("SELECT title FROM arcs WHERE id = ?", m[1]).Scan(&name)
+		if err := db.QueryRow("SELECT title FROM arcs WHERE id = ?", m[1]).Scan(&name); err != nil {
+			LogDBError(db, "querying arcs", err)
+		}
 	} else {
 		name = strings.ReplaceAll(strings.Trim(path, "/"), "-", " ")
 	}
@@ -76,17 +88,27 @@ func LinkifyURLs(input, domain string, db *sql.DB) string {
 		return key
 	})
 
+	// Matches arrive in document order, so this tracks whether the text is already a link's
+	// label ([url]http://…[/url]); linkifying it would nest one <a> inside another.
+	inLink := false
 	result := autoLinkRe.ReplaceAllStringFunc(input, func(match string) string {
 		if match[0] == '<' {
+			inLink = opensOrClosesLink(match, inLink)
+			return match
+		}
+		if inLink {
 			return match
 		}
 		trimmed := strings.TrimRight(match, ".,;:!?)]}")
 		suffix := match[len(trimmed):]
-		label := resolveInternalLinkLabel(trimmed, domain, db)
+		// The input is HTML, so the URL text is already escaped (& is &amp;): unescape it
+		// before escaping it into the attribute, or query strings end up as &amp;amp;.
+		rawURL := html.UnescapeString(trimmed)
+		label := resolveInternalLinkLabel(rawURL, domain, db)
 		if label == "" {
-			label = trimmed
+			label = rawURL
 		}
-		return `<a href="` + html.EscapeString(trimmed) + `">` + html.EscapeString(label) + `</a>` + suffix
+		return `<a href="` + html.EscapeString(rawURL) + `">` + html.EscapeString(label) + `</a>` + suffix
 	})
 
 	for key, block := range placeholders {
@@ -94,8 +116,127 @@ func LinkifyURLs(input, domain string, db *sql.DB) string {
 	}
 	return result
 }
+
+// opensOrClosesLink returns whether the text after tag is inside an <a> element.
+func opensOrClosesLink(tag string, inLink bool) bool {
+	lower := strings.ToLower(tag)
+	switch {
+	case strings.HasPrefix(lower, "<a ") || lower == "<a>":
+		return true
+	case strings.HasPrefix(lower, "</a>") || strings.HasPrefix(lower, "</a "):
+		return false
+	}
+	return inLink
+}
+
 var audioExtRegexp = regexp.MustCompile(`(?i)\.(mp3|ogg|wav|flac|aac|m4a|opus|webm)(\?.*)?$`)
 var cssDimensionRe = regexp.MustCompile(`^[a-zA-Z0-9.%\-]+$`)
+
+// audioPlayerTag builds the player for an [audio] link: an <audio> element for a direct audio
+// file (empty sourceSite) or a streaming service's embed iframe. ok is false when the link does
+// not fit the source.
+// Attribute values are left raw: HTMLTag.Compile escapes them, so escaping here too would turn
+// "&" into "&amp;amp;" and break links with several query parameters.
+func audioPlayerTag(sourceSite, rawURL string) (*bbcode.HTMLTag, bool) {
+	out := bbcode.NewHTMLTag("")
+	if sourceSite == "" {
+		if !audioExtRegexp.MatchString(rawURL) {
+			return out, false
+		}
+		out.Name = "audio"
+		out.Attrs["src"] = rawURL
+		out.Attrs["controls"] = "true"
+		out.Attrs["preload"] = "metadata"
+		return out, true
+	}
+
+	type embedCfg struct {
+		src    string
+		height string
+		allow  string
+	}
+	var cfg embedCfg
+
+	switch strings.ToLower(sourceSite) {
+	case "soundcloud":
+		if !soundcloudRe.MatchString(rawURL) {
+			return out, false
+		}
+		cfg = embedCfg{
+			src:    "https://w.soundcloud.com/player/?url=" + url.QueryEscape(rawURL),
+			height: "166",
+			allow:  "autoplay",
+		}
+	case "spotify":
+		m := spotifyRe.FindStringSubmatch(rawURL)
+		if len(m) < 3 {
+			return out, false
+		}
+		cfg = embedCfg{
+			src:    "https://open.spotify.com/embed/" + m[1] + "/" + m[2],
+			height: "152",
+			allow:  "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture",
+		}
+	case "archive":
+		m := archiveRe.FindStringSubmatch(rawURL)
+		if len(m) < 2 {
+			return out, false
+		}
+		cfg = embedCfg{
+			src:    "https://archive.org/embed/" + m[1],
+			height: "60",
+			allow:  "autoplay",
+		}
+	case "bandcamp":
+		if !bandcampEmbedRe.MatchString(rawURL) {
+			return out, false
+		}
+		cfg = embedCfg{
+			src:    rawURL,
+			height: "120",
+			allow:  "autoplay",
+		}
+	default:
+		return out, false
+	}
+
+	out.Name = "iframe"
+	out.Attrs["src"] = cfg.src
+	out.Attrs["width"] = "100%"
+	out.Attrs["height"] = cfg.height
+	out.Attrs["frameborder"] = "0"
+	out.Attrs["allow"] = cfg.allow
+	out.Attrs["loading"] = "lazy"
+	return out, true
+}
+
+// IsValidAudioLink reports whether an [audio] tag with this source and link renders a player,
+// and the link is an absolute http(s) URL. Links with square brackets are refused so the link
+// cannot close or open BBCode tags.
+func IsValidAudioLink(sourceSite, rawURL string) bool {
+	if strings.ContainsAny(rawURL, "[]") || strings.ContainsAny(sourceSite, "[] =") {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	_, ok := audioPlayerTag(sourceSite, rawURL)
+	return ok
+}
+
+// AudioBBCode is the [audio] tag the post toolbar inserts for this source and link.
+func AudioBBCode(sourceSite, rawURL string) string {
+	if sourceSite == "" {
+		return "[audio]" + rawURL + "[/audio]"
+	}
+	return "[audio source_site=" + sourceSite + "]" + rawURL + "[/audio]"
+}
+
+// RenderAudioPlayer renders an audio link exactly as a post renders its [audio] tag.
+func RenderAudioPlayer(sourceSite, rawURL string) string {
+	return ParseBBCode(AudioBBCode(sourceSite, rawURL))
+}
 
 var allowedDivStyleProps = map[string]bool{
 	"border":          true,
@@ -233,19 +374,23 @@ func isArcGMForTopic(userID, topicID int, db *sql.DB) bool {
 		return false
 	}
 	var count int
-	db.QueryRow(`
+	if err := db.QueryRow(`
 		SELECT COUNT(*) FROM arc_game_masters agm
 		JOIN arc_episodes ae ON ae.arc_id = agm.arc_id
 		JOIN episode_base eb ON eb.id = ae.episode_id
-		WHERE eb.topic_id = ? AND agm.user_id = ?`, topicID, userID).Scan(&count)
+		WHERE eb.topic_id = ? AND agm.user_id = ?`, topicID, userID).Scan(&count); err != nil {
+		LogDBError(db, "querying arc_game_masters", err)
+	}
 	if count > 0 {
 		return true
 	}
-	db.QueryRow(`
+	if err := db.QueryRow(`
 		SELECT COUNT(*) FROM arcs a
 		JOIN arc_episodes ae ON ae.arc_id = a.id
 		JOIN episode_base eb ON eb.id = ae.episode_id
-		WHERE eb.topic_id = ? AND a.creator_id = ?`, topicID, userID).Scan(&count)
+		WHERE eb.topic_id = ? AND a.creator_id = ?`, topicID, userID).Scan(&count); err != nil {
+		LogDBError(db, "querying arcs", err)
+	}
 	return count > 0
 }
 
@@ -278,7 +423,10 @@ func ProcessHideBlocks(content string, userID int, topicID int, db *sql.DB) stri
 		for i, id := range userIDs {
 			args[i] = id
 		}
-		type userLink struct{ id int; username string }
+		type userLink struct {
+			id       int
+			username string
+		}
 		var users []userLink
 		if rows, err := db.Query("SELECT id, username FROM users WHERE id IN ("+placeholders+")", args...); err == nil {
 			defer rows.Close()
@@ -440,7 +588,7 @@ func sanitizeStyle(raw string) string {
 func applyStyle(node *bbcode.BBCodeNode, out *bbcode.HTMLTag) {
 	if raw, ok := getRawArg(node, "style"); ok {
 		if sanitized := sanitizeStyle(raw); sanitized != "" {
-			out.Attrs["style"] = html.EscapeString(sanitized)
+			out.Attrs["style"] = sanitized // HTMLTag.Compile escapes attribute values
 		}
 	}
 }
@@ -657,87 +805,14 @@ func GetBBCompiler() bbcode.Compiler {
 			title = "Spoiler"
 		}
 
-		out.Attrs["data-title"] = html.EscapeString(title)
+		out.Attrs["data-title"] = title // HTMLTag.Compile escapes attribute values
 
 		return out, true
 	})
 
 	compiler.SetTag("audio", func(node *bbcode.BBCodeNode) (*bbcode.HTMLTag, bool) {
-		out := bbcode.NewHTMLTag("")
-		rawURL := strings.TrimSpace(bbcode.CompileText(node))
-
-		sourceSite, hasSourceSite := getRawArg(node, "source_site")
-		if !hasSourceSite {
-			// File-based audio (<audio> element)
-			if !audioExtRegexp.MatchString(rawURL) {
-				return out, false
-			}
-			out.Name = "audio"
-			out.Attrs["src"] = html.EscapeString(rawURL)
-			out.Attrs["controls"] = "true"
-			out.Attrs["preload"] = "metadata"
-			return out, true
-		}
-
-		// Streaming service embeds (<iframe>)
-		type embedCfg struct {
-			src    string
-			height string
-			allow  string
-		}
-		var cfg embedCfg
-
-		switch strings.ToLower(sourceSite) {
-		case "soundcloud":
-			if !soundcloudRe.MatchString(rawURL) {
-				return out, false
-			}
-			cfg = embedCfg{
-				src:    "https://w.soundcloud.com/player/?url=" + url.QueryEscape(rawURL),
-				height: "166",
-				allow:  "autoplay",
-			}
-		case "spotify":
-			m := spotifyRe.FindStringSubmatch(rawURL)
-			if len(m) < 3 {
-				return out, false
-			}
-			cfg = embedCfg{
-				src:    "https://open.spotify.com/embed/" + m[1] + "/" + m[2],
-				height: "152",
-				allow:  "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture",
-			}
-		case "archive":
-			m := archiveRe.FindStringSubmatch(rawURL)
-			if len(m) < 2 {
-				return out, false
-			}
-			cfg = embedCfg{
-				src:    "https://archive.org/embed/" + m[1],
-				height: "60",
-				allow:  "autoplay",
-			}
-		case "bandcamp":
-			if !bandcampEmbedRe.MatchString(rawURL) {
-				return out, false
-			}
-			cfg = embedCfg{
-				src:    rawURL,
-				height: "120",
-				allow:  "autoplay",
-			}
-		default:
-			return out, false
-		}
-
-		out.Name = "iframe"
-		out.Attrs["src"] = html.EscapeString(cfg.src)
-		out.Attrs["width"] = "100%"
-		out.Attrs["height"] = cfg.height
-		out.Attrs["frameborder"] = "0"
-		out.Attrs["allow"] = cfg.allow
-		out.Attrs["loading"] = "lazy"
-		return out, true
+		sourceSite, _ := getRawArg(node, "source_site")
+		return audioPlayerTag(sourceSite, strings.TrimSpace(bbcode.CompileText(node)))
 	})
 
 	compiler.SetTag("video", func(node *bbcode.BBCodeNode) (*bbcode.HTMLTag, bool) {
@@ -892,6 +967,8 @@ func GetBBCompiler() bbcode.Compiler {
 
 		return out, false
 	})
+
+	compiler.SetTag("tooltip", compileTooltip)
 
 	compiler.SetTag("hide", func(node *bbcode.BBCodeNode) (*bbcode.HTMLTag, bool) {
 		out := bbcode.NewHTMLTag("")

@@ -101,7 +101,7 @@ func (CurrencyIncomeType) GetIncomeTypes(db *sql.DB, lang string) []CurrencyInco
 	}
 	defer rows.Close()
 
-	localizer := Services.NewLocalizer(lang)
+	localizer := Services.NewLocalizer(db, lang)
 
 	var result []CurrencyIncomeType
 	for rows.Next() {
@@ -137,7 +137,7 @@ func (CurrencySpendType) GetSpendTypes(db *sql.DB, lang string) []CurrencySpendT
 	}
 	defer rows.Close()
 
-	localizer := Services.NewLocalizer(lang)
+	localizer := Services.NewLocalizer(db, lang)
 
 	var result []CurrencySpendType
 	for rows.Next() {
@@ -171,7 +171,7 @@ func GetActiveCurrencySpendTypesHandler(c *gin.Context, db *sql.DB) {
 	}
 	defer rows.Close()
 
-	localizer := Services.NewLocalizer(lang)
+	localizer := Services.NewLocalizer(db, lang)
 	result := []CurrencySpendType{}
 	for rows.Next() {
 		var t CurrencySpendType
@@ -235,7 +235,7 @@ func GetActiveCurrencyIncomeTypesHandler(c *gin.Context, db *sql.DB) {
 	}
 	defer rows.Close()
 
-	localizer := Services.NewLocalizer(lang)
+	localizer := Services.NewLocalizer(db, lang)
 	result := []CurrencyIncomeType{}
 	for rows.Next() {
 		var t CurrencyIncomeType
@@ -432,7 +432,9 @@ func AddUserCurrencyTransactionHandler(c *gin.Context, db *sql.DB) {
 	c.JSON(http.StatusOK, gin.H{"message": "Transaction added"})
 
 	var newTotal int
-	_ = db.QueryRow("SELECT amount FROM currency_user_account WHERE user_id = ?", userID).Scan(&newTotal)
+	if err := db.QueryRow("SELECT amount FROM currency_user_account WHERE user_id = ?", userID).Scan(&newTotal); err != nil {
+		Services.LogDBError(db, "querying currency_user_account", err)
+	}
 
 	message := fmt.Sprintf("Your account has been credited with %d", req.Amount)
 	if req.Type == CurrencyTransactionSpend {

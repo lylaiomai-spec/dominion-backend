@@ -3,20 +3,25 @@ package EventHandlers
 import (
 	"cuento-backend/src/Entities"
 	"cuento-backend/src/Events"
+	"cuento-backend/src/Logging"
 	"cuento-backend/src/Services"
-	"cuento-backend/src/Websockets"
 	"database/sql"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
 func refreshSubforumStats(db *sql.DB, subforumID int) {
 	var topicCount int
-	_ = db.QueryRow("SELECT COUNT(*) FROM topics WHERE subforum_id = ? AND status != ?", subforumID, Entities.DeletedTopic).Scan(&topicCount)
+	if err := db.QueryRow("SELECT COUNT(*) FROM topics WHERE subforum_id = ? AND status != ?", subforumID, Entities.DeletedTopic).Scan(&topicCount); err != nil {
+		Services.LogDBError(db, "querying topics", err)
+	}
 
 	var postCount int
-	_ = db.QueryRow("SELECT COUNT(*) FROM posts p JOIN topics t ON p.topic_id = t.id WHERE t.subforum_id = ? AND COALESCE(p.is_deleted, 0) != 1 AND t.status != ?", subforumID, Entities.DeletedTopic).Scan(&postCount)
+	if err := db.QueryRow("SELECT COUNT(*) FROM posts p JOIN topics t ON p.topic_id = t.id WHERE t.subforum_id = ? AND COALESCE(p.is_deleted, 0) != 1 AND t.status != ?", subforumID, Entities.DeletedTopic).Scan(&postCount); err != nil {
+		Services.LogDBError(db, "querying posts", err)
+	}
 
 	var lastPostID *int64
 	var lastPostTopicID *int64
@@ -39,60 +44,81 @@ func refreshSubforumStats(db *sql.DB, subforumID int) {
 		var lastTopicName *string
 		err2 := db.QueryRow("SELECT id, name FROM topics WHERE subforum_id = ? AND status != ? ORDER BY date_created DESC LIMIT 1", subforumID, Entities.DeletedTopic).Scan(&lastTopicID, &lastTopicName)
 		if err2 == sql.ErrNoRows {
-			_, _ = db.Exec(`UPDATE subforums SET topic_number = 0, post_number = 0,
+			if _, err := db.Exec(`UPDATE subforums SET topic_number = 0, post_number = 0,
 				last_post_topic_id = NULL, last_post_topic_name = NULL,
 				last_post_id = NULL, date_last_post = NULL,
 				last_post_author_user_name = NULL, show_last_topic = NULL
-				WHERE id = ?`, subforumID)
+				WHERE id = ?`, subforumID); err != nil {
+				Services.LogDBError(db, "updating subforums", err)
+			}
 		} else if err2 == nil {
-			_, _ = db.Exec(`UPDATE subforums SET topic_number = ?, post_number = ?,
+			if _, err := db.Exec(`UPDATE subforums SET topic_number = ?, post_number = ?,
 				last_post_topic_id = ?, last_post_topic_name = ?,
 				last_post_id = NULL, date_last_post = NULL,
 				last_post_author_user_name = NULL, show_last_topic = true
-				WHERE id = ?`, topicCount, postCount, lastTopicID, lastTopicName, subforumID)
+				WHERE id = ?`, topicCount, postCount, lastTopicID, lastTopicName, subforumID); err != nil {
+				Services.LogDBError(db, "updating subforums", err)
+			}
 		}
 	} else if err == nil {
-		_, _ = db.Exec(`UPDATE subforums SET topic_number = ?, post_number = ?,
+		if _, err := db.Exec(`UPDATE subforums SET topic_number = ?, post_number = ?,
 			last_post_topic_id = ?, last_post_topic_name = ?,
 			last_post_id = ?, date_last_post = ?,
 			last_post_author_user_name = ?, show_last_topic = false
 			WHERE id = ?`,
 			topicCount, postCount, lastPostTopicID, lastPostTopicName,
-			lastPostID, lastPostDate, lastPostAuthor, subforumID)
+			lastPostID, lastPostDate, lastPostAuthor, subforumID); err != nil {
+			Services.LogDBError(db, "updating subforums", err)
+		}
 	}
 }
 
+// MarkTopicPostsDeleted sets is_deleted on every post of the given topics, so queries that
+// filter posts only by is_deleted also skip posts of deleted topics. Only topics still in
+// DeletedTopic status are touched; returns the number of posts marked.
+func MarkTopicPostsDeleted(db *sql.DB, topicIDs []int) (int64, error) {
+	if len(topicIDs) == 0 {
+		return 0, nil
+	}
+	placeholders := strings.Repeat("?,", len(topicIDs)-1) + "?"
+	args := make([]interface{}, 0, len(topicIDs)+1)
+	args = append(args, Entities.DeletedTopic)
+	for _, id := range topicIDs {
+		args = append(args, id)
+	}
+	result, err := db.Exec(fmt.Sprintf(`
+		UPDATE posts p
+		JOIN topics t ON t.id = p.topic_id
+		SET p.is_deleted = 1
+		WHERE t.status = ? AND t.id IN (%s) AND COALESCE(p.is_deleted, 0) != 1`, placeholders), args...)
+	if err != nil {
+		return 0, fmt.Errorf("marking posts of topics %v deleted: %w", topicIDs, err)
+	}
+	return result.RowsAffected()
+}
+
 func RegisterTopicEventHandlers() {
-	// Subscriber 1: Update Global Stats
-	Events.Subscribe(Events.TopicCreated, func(db *sql.DB, data Events.EventData) {
-		_, ok := data.(Events.TopicCreatedEvent)
+	// Subscriber: Soft-delete the posts of deleted topics
+	Events.Subscribe(Events.TopicsDeleted, func(db *sql.DB, data Events.EventData) {
+		event, ok := data.(Events.TopicsDeletedEvent)
 		if !ok {
 			return
 		}
-
-		_, err := db.Exec("UPDATE global_stats SET stat_value = stat_value + 1 WHERE stat_name = 'total_post_number'")
-		if err != nil {
-			fmt.Printf("Error updating global post stats: %v\n", err)
-		}
-		_, err = db.Exec("UPDATE global_stats SET stat_value = stat_value + 1 WHERE stat_name = 'total_topic_number'")
-		if err != nil {
-			fmt.Printf("Error updating global topic stats: %v\n", err)
+		if _, err := MarkTopicPostsDeleted(db, event.TopicIDs); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error soft-deleting posts of deleted topics: %v", err)
 		}
 	})
 
-	// Subscriber 2: Update Subforum Stats
+	// Subscriber: Count the new topic. Its opening post is counted by the PostCreated handlers.
 	Events.Subscribe(Events.TopicCreated, func(db *sql.DB, data Events.EventData) {
 		event, ok := data.(Events.TopicCreatedEvent)
 		if !ok {
 			return
 		}
-
-		_, err := db.Exec("UPDATE subforums SET topic_number = COALESCE(topic_number, 0) + 1, post_number = COALESCE(post_number, 0) + 1, last_post_topic_id = ?, last_post_topic_name = ?, last_post_id = ?, date_last_post = NOW(), last_post_author_user_name = ? WHERE id = ?",
-			event.TopicID, event.Title, event.PostID, event.Username, event.SubforumID)
-		if err != nil {
-			fmt.Printf("Error updating subforum stats: %v\n", err)
+		if err := CountCreatedTopic(db, event); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error counting created topic %d: %v", event.TopicID, err)
+			return
 		}
-
 		Events.Publish(db, Events.SubforumUpdated, Events.SubforumUpdatedEvent{SubforumID: event.SubforumID})
 	})
 
@@ -129,27 +155,29 @@ func RegisterTopicEventHandlers() {
 
 		sfIDStr := strconv.Itoa(event.SubforumID)
 
-		viewforumUserIDs := Websockets.MainHub.GetUserIDsOnPage("viewforum", sfIDStr)
+		viewforumUserIDs := Services.SiteFor(db).Hub.GetUserIDsOnPage("viewforum", sfIDStr)
 		if len(viewforumUserIDs) > 0 {
-			Websockets.MainHub.BroadcastToUsers(viewforumUserIDs, map[string]interface{}{
+			Services.SiteFor(db).Hub.BroadcastToUsers(viewforumUserIDs, map[string]interface{}{
 				"type": "page_changed",
 				"data": Entities.NotificationPageChanged{PageType: "viewforum", Id: &sfIDStr},
 			})
 		}
 
-		indexUserIDs := Websockets.MainHub.GetUserIDsOnPageType("index")
+		indexUserIDs := Services.SiteFor(db).Hub.GetUserIDsOnPageType("index")
 		for _, uid := range indexUserIDs {
 			sfID := event.SubforumID
 			noHighlight := false
 			var h bool
 			if uid != 0 {
-				_ = db.QueryRow(
+				if err := db.QueryRow(
 					"SELECT hide_new_posts_index FROM user_subforum_settings WHERE user_id = ? AND subforum_id = ?",
 					uid, event.SubforumID,
-				).Scan(&h)
+				).Scan(&h); err != nil {
+					Services.LogDBError(db, "querying user_subforum_settings", err)
+				}
 				noHighlight = h
 			}
-			Websockets.MainHub.SendNotification(uid, map[string]interface{}{
+			Services.SiteFor(db).Hub.SendNotification(uid, map[string]interface{}{
 				"type": "page_changed",
 				"data": Entities.NotificationPageChanged{
 					PageType:    "index",
@@ -168,31 +196,27 @@ func RegisterTopicEventHandlers() {
 		}
 
 		// Get all users currently reading this topic
-		users := Services.ActivityStorage.GetUsersOnPage("topic", event.TopicID)
+		users := Services.SiteFor(db).Activity.GetUsersOnPage("topic", event.TopicID)
 
 		// Construct the notification message — only visible users appear in the list
-		type Viewer struct {
-			UserID   int    `json:"user_id"`
-			Username string `json:"username"`
-		}
-		var viewerList []Viewer
+		viewerList := make([]Entities.ShortUser, 0, len(users))
 		for _, u := range users {
 			if u.IsVisible {
-				viewerList = append(viewerList, Viewer{
-					UserID:   u.UserID,
-					Username: u.Username,
-				})
+				viewerList = append(viewerList, Entities.ShortUser{Id: u.UserID, Username: u.Username})
 			}
 		}
 
+		// topic_id lets the client ignore a list meant for a topic it has already left
+		topicID, _ := strconv.Atoi(event.TopicID)
 		notification := map[string]interface{}{
-			"type": "topic_viewers_update",
-			"data": viewerList,
+			"type":     "topic_viewers_update",
+			"topic_id": topicID,
+			"data":     viewerList,
 		}
 
 		// Send to each user on the page
 		for _, u := range users {
-			Websockets.MainHub.SendNotification(u.UserID, notification)
+			Services.SiteFor(db).Hub.SendNotification(u.UserID, notification)
 		}
 	})
 
@@ -203,15 +227,27 @@ func RegisterTopicEventHandlers() {
 			return
 		}
 		pageID := strconv.FormatInt(event.TopicID, 10)
-		userIDs := Websockets.MainHub.GetUserIDsOnPage("topic", pageID)
+		userIDs := Services.SiteFor(db).Hub.GetUserIDsOnPage("topic", pageID)
 		if len(userIDs) == 0 {
 			return
 		}
-		Websockets.MainHub.BroadcastToUsers(userIDs, map[string]interface{}{
+		Services.SiteFor(db).Hub.BroadcastToUsers(userIDs, map[string]interface{}{
 			"type":                   "topic_full",
 			"topic_id":               event.TopicID,
 			"triggered_by_user_id":   event.TriggeredByUser,
 			"triggered_by_post_date": event.TriggeredByPostDate,
 		})
 	})
+}
+
+// CountCreatedTopic adds the topic to the forum and subforum topic counts. Post counts are left to
+// the opening post's PostCreated event, so the post is counted once.
+func CountCreatedTopic(db *sql.DB, event Events.TopicCreatedEvent) error {
+	if _, err := db.Exec("UPDATE global_stats SET stat_value = stat_value + 1 WHERE stat_name = 'total_topic_number'"); err != nil {
+		return fmt.Errorf("updating global topic count: %w", err)
+	}
+	if _, err := db.Exec("UPDATE subforums SET topic_number = COALESCE(topic_number, 0) + 1 WHERE id = ?", event.SubforumID); err != nil {
+		return fmt.Errorf("updating topic count of subforum %d: %w", event.SubforumID, err)
+	}
+	return nil
 }

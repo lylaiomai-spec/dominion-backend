@@ -8,6 +8,7 @@ import (
 	"cuento-backend/src/Features"
 	"cuento-backend/src/MCP"
 	"cuento-backend/src/Middlewares"
+	"cuento-backend/src/Router"
 	"cuento-backend/src/Services"
 	"database/sql"
 	"encoding/csv"
@@ -43,6 +44,9 @@ var (
 
 func TestMain(m *testing.M) {
 	gin.SetMode(gin.TestMode)
+	if err := os.Setenv("JWT_SECRET", "test-secret-0123456789abcdef0123456789"); err != nil {
+		log.Fatalf("setting JWT_SECRET: %v", err)
+	}
 	if err := Services.InitI18n("../locales"); err != nil {
 		log.Fatalf("loading locales: %v", err)
 	}
@@ -50,7 +54,9 @@ func TestMain(m *testing.M) {
 	if testDBError != nil {
 		log.Printf("WARNING: database tests will be skipped: %v", testDBError)
 	}
-	Services.DB = testDB
+	if err := Services.UseSingleSite(testDB); err != nil {
+		log.Fatalf("creating the test site: %v", err)
+	}
 
 	code := m.Run()
 
@@ -312,7 +318,7 @@ func signToken(t *testing.T, userID int) string {
 		UserID:           userID,
 		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))},
 	}
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(Middlewares.JwtKey)
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(Services.TokenKey(testDB))
 	if err != nil {
 		t.Fatalf("signing token: %v", err)
 	}
@@ -323,32 +329,126 @@ func signToken(t *testing.T, userID int) string {
 // the endpoints under test.
 func newTestRouter(db *sql.DB) *gin.Engine {
 	r := gin.New()
+	r.Use(Middlewares.Registered()...)
 	r.Use(Middlewares.ErrorMiddleware())
-	r.Use(Middlewares.FeatureFlagsMiddleware(db))
+	r.Use(Middlewares.FeatureFlagsMiddleware())
 
 	public := r.Group("/")
 	public.POST("/register", func(c *gin.Context) { Controllers.Register(c, db) })
 	public.POST("/login", func(c *gin.Context) { Controllers.Login(c, db) })
+	public.GET("/frontend-templates/runtime.js", func(c *gin.Context) { Controllers.GetRuntimeTemplatesScript(c, db) })
+	public.GET("/locales", func(c *gin.Context) { Controllers.GetLocales(c, db) })
+	public.GET("/locale/runtime.js", func(c *gin.Context) { Controllers.GetLocalesScript(c, db) })
+	public.GET("/locale/translations/:code", func(c *gin.Context) { Controllers.GetLocaleTranslations(c, db) })
+	public.POST("/external-app/post", func(c *gin.Context) { Controllers.ExternalAppPost(c, db) })
+
+	authOnly := r.Group("/")
+	authOnly.Use(Middlewares.AuthMiddleware(), Middlewares.UserLocaleMiddleware())
+	Router.ApplyAuthOnly(Router.NewCustomRouter(authOnly))
 
 	optional := r.Group("/")
-	optional.Use(Middlewares.OptionalAuthMiddleware(), Middlewares.UserLocaleMiddleware(db))
+	optional.Use(Middlewares.OptionalAuthMiddleware(), Middlewares.UserLocaleMiddleware())
 	optional.GET("/topic/get/:id", func(c *gin.Context) { Controllers.GetTopic(c, db) })
 	optional.GET("/character/get/:id", func(c *gin.Context) { Controllers.GetCharacter(c, db) })
+	optional.GET("/character-list", func(c *gin.Context) { Controllers.GetCharacterList(c, db) })
+	optional.GET("/user/profile/:userID", func(c *gin.Context) { Controllers.GetUserProfile(c, db) })
+	optional.GET("/user-masks/:userID", func(c *gin.Context) { Controllers.GetUserMasks(c, db) })
 	optional.POST("/post/create", func(c *gin.Context) { Controllers.CreatePost(c, db) })
+	optional.GET("/topic-posts/:id", func(c *gin.Context) { Controllers.GetPostsByTopic(c, db) })
+	optional.GET("/user-posts/:user_id", func(c *gin.Context) { Controllers.GetPostsByUser(c, db) })
+	optional.GET("/character-posts/:character_id", func(c *gin.Context) { Controllers.GetPostsByCharacter(c, db) })
+	optional.GET("/faction/:faction_id", func(c *gin.Context) { Controllers.GetFactionPage(c, db) })
+	optional.GET("/episode-autocomplete/:term", func(c *gin.Context) { Controllers.GetEpisodeAutocomplete(c, db) })
+	public.GET("/calendars", func(c *gin.Context) { Controllers.ListFreeFormatDateSettingOptions(c, db) })
+	public.GET("/calendar/:id", func(c *gin.Context) { Controllers.GetFreeFormatDateSetting(c, db) })
+	optional.GET("/chronologies", func(c *gin.Context) { Controllers.ListChronologies(c, db) })
+	optional.GET("/chronology/:id", func(c *gin.Context) { Controllers.GetChronology(c, db) })
+	optional.GET("/chronology/:id/events", func(c *gin.Context) { Controllers.GetChronologyEvents(c, db) })
+	optional.GET("/smiles", func(c *gin.Context) { Controllers.GetSmileTree(c, db) })
+	optional.GET("/playlist/:id", func(c *gin.Context) { Controllers.GetPlaylist(c, db) })
+	optional.GET("/associations/:entity_type/:entity_id", func(c *gin.Context) { Controllers.GetTargetAssociations(c, db) })
 
 	protected := r.Group("/")
-	protected.Use(Middlewares.AuthMiddleware(), Middlewares.PermissionsMiddleware(db), Middlewares.UserLocaleMiddleware(db))
+	protected.Use(Middlewares.AuthMiddleware(), Middlewares.PermissionsMiddleware(), Middlewares.UserLocaleMiddleware())
 	protected.POST("/character/create", func(c *gin.Context) { Controllers.CreateCharacter(c, db) })
 	protected.POST("/episode/create", func(c *gin.Context) { Controllers.CreateEpisode(c, db) })
+	protected.POST("/faction/create", func(c *gin.Context) { Controllers.CreateFaction(c, db) })
+	protected.POST("/character-profile/preview", func(c *gin.Context) { Controllers.PreviewCharacterProfile(c, db) })
+	protected.POST("/character-profile/update/:id", func(c *gin.Context) { Controllers.CharacterProfileUpdate(c, db) })
+	protected.POST("/mask/create", func(c *gin.Context) { Controllers.CreateMask(c, db) })
+	protected.POST("/mask/update/:id", func(c *gin.Context) { Controllers.UpdateMask(c, db) })
+	protected.POST("/mask/:id/avatar", func(c *gin.Context) { Controllers.UploadMaskAvatar(c, db) })
+	protected.POST("/character-profile/:id/avatar", func(c *gin.Context) { Controllers.UploadCharacterProfileAvatar(c, db) })
+	protected.POST("/user/update/:id", func(c *gin.Context) { Controllers.UpdateUserData(c, db) })
+	protected.POST("/user/:user_id/avatar", func(c *gin.Context) { Controllers.UploadOtherUserAvatar(c, db) })
+	protected.POST("/faction/update/:id", func(c *gin.Context) { Controllers.UpdateFactionById(c, db) })
+	protected.POST("/chronology/create", func(c *gin.Context) { Controllers.CreateChronology(c, db) })
+	protected.POST("/chronology/update/:id", func(c *gin.Context) { Controllers.UpdateChronology(c, db) })
+	protected.POST("/chronology/delete/:id", func(c *gin.Context) { Controllers.DeleteChronology(c, db) })
+	protected.POST("/chronology/:id/event/create", func(c *gin.Context) { Controllers.CreateChronologyEvent(c, db) })
+	protected.GET("/chronology/:id/episode-values/:episode_id", func(c *gin.Context) { Controllers.GetChronologyEpisodeValues(c, db) })
+	protected.GET("/chronology/:id/event-groups", func(c *gin.Context) { Controllers.GetChronologyEventGroups(c, db) })
+	protected.POST("/chronology-event/update/:id", func(c *gin.Context) { Controllers.UpdateChronologyEvent(c, db) })
+	protected.POST("/chronology-event/delete/:id", func(c *gin.Context) { Controllers.DeleteChronologyEvent(c, db) })
+	protected.GET("/playlists/mine", func(c *gin.Context) { Controllers.ListMyPlaylists(c, db) })
+	protected.POST("/playlist/create", func(c *gin.Context) { Controllers.CreatePlaylist(c, db) })
+	protected.POST("/playlist/update/:id", func(c *gin.Context) { Controllers.UpdatePlaylist(c, db) })
+	protected.POST("/playlist/delete/:id", func(c *gin.Context) { Controllers.DeletePlaylist(c, db) })
+	protected.POST("/playlist/:id/entry/create", func(c *gin.Context) { Controllers.CreatePlaylistEntries(c, db) })
+	protected.POST("/playlist-entry/update/:id", func(c *gin.Context) { Controllers.UpdatePlaylistEntry(c, db) })
+	protected.POST("/playlist-entry/delete/:id", func(c *gin.Context) { Controllers.DeletePlaylistEntry(c, db) })
+	protected.POST("/playlist-entry/move/:id", func(c *gin.Context) { Controllers.MovePlaylistEntry(c, db) })
+	protected.POST("/association/create", func(c *gin.Context) { Controllers.CreateAssociation(c, db) })
+	protected.POST("/association/approve/:id", func(c *gin.Context) { Controllers.ApproveAssociation(c, db) })
+	protected.POST("/association/decline/:id", func(c *gin.Context) { Controllers.DeclineAssociation(c, db) })
+	protected.POST("/association/delete/:id", func(c *gin.Context) { Controllers.DeleteAssociation(c, db) })
 	protected.POST("/wanted-character/create", func(c *gin.Context) { Controllers.CreateWantedCharacter(c, db) })
 	protected.POST("/post/update/:id", func(c *gin.Context) { Controllers.UpdatePost(c, db) })
+	protected.POST("/post-draft/create", func(c *gin.Context) { Controllers.CreatePostDraft(c, db) })
+	protected.POST("/post-draft/update/:id", func(c *gin.Context) { Controllers.UpdatePostDraft(c, db) })
 	protected.POST("/topic/update/:id", func(c *gin.Context) { Controllers.UpdateTopic(c, db) })
+	protected.POST("/topic/delete/:id", func(c *gin.Context) { Controllers.DeleteTopic(c, db) })
+	protected.POST("/post/delete/:id", func(c *gin.Context) { Controllers.DeletePost(c, db) })
+	protected.POST("/admin/topics/delete", func(c *gin.Context) { Controllers.BatchDeleteTopics(c, db) })
+	protected.POST("/topic/create", func(c *gin.Context) { Controllers.CreateTopic(c, db) })
+	protected.POST("/lore-topic/create", func(c *gin.Context) { Controllers.CreateLoreTopic(c, db) })
 	protected.GET("/notifications/unread", func(c *gin.Context) { Controllers.GetUnreadNotifications(c, db) })
 	protected.POST("/notifications/dismiss/:id", func(c *gin.Context) { Controllers.DismissNotification(c, db) })
 	protected.GET("/ai-chat/history", func(c *gin.Context) { MCP.GetAIChatHistory(c, db) })
 	protected.POST("/ai-chat/clear", func(c *gin.Context) { MCP.ClearAIContext(c) })
 	protected.GET("/characters/archiving-warnings", func(c *gin.Context) { Controllers.GetArchivingWarnings(c, db) })
 	protected.POST("/currency/user/:user_id/transactions/add", func(c *gin.Context) { Features.AddUserCurrencyTransactionHandler(c, db) })
+	protected.GET("/admin/locale/:id/download/frontend", func(c *gin.Context) { Controllers.DownloadFrontEndLocaleFile(c, db) })
+	protected.GET("/admin/locale/:id/download/backend", func(c *gin.Context) { Controllers.DownloadBackEndLocaleFile(c, db) })
+	protected.POST("/admin/locale/upload", func(c *gin.Context) { Controllers.UploadLocale(c, db) })
+	protected.POST("/admin/locale/:id/reupload", func(c *gin.Context) { Controllers.ReuploadLocaleFiles(c, db) })
+	protected.POST("/admin/locale/:id/install", func(c *gin.Context) { Controllers.InstallLocale(c, db) })
+	protected.POST("/admin/locale/:id/uninstall", func(c *gin.Context) { Controllers.UninstallLocale(c, db) })
+	protected.POST("/admin/locale/:id/delete", func(c *gin.Context) { Controllers.DeleteLocale(c, db) })
+	protected.GET("/admin/frontend-templates/components", func(c *gin.Context) { Controllers.GetFrontendComponents(c, db) })
+	protected.GET("/admin/frontend-templates/components-versions/*name", func(c *gin.Context) { Controllers.GetFrontendComponentVersions(c, db) })
+	protected.GET("/admin/frontend-templates/component/version/:id", func(c *gin.Context) { Controllers.GetFrontendComponentVersion(c, db) })
+	protected.POST("/admin/frontend-templates/component/save", func(c *gin.Context) { Controllers.SaveFrontendComponentTemplate(c, db) })
+	protected.POST("/admin/frontend-templates/component/:id/publish", func(c *gin.Context) { Controllers.PublishFrontendComponentTemplate(c, db) })
+	protected.POST("/admin/frontend-templates/component/unpublish/*name", func(c *gin.Context) { Controllers.UnpublishFrontendComponentTemplate(c, db) })
+	protected.POST("/post-reaction/create", func(c *gin.Context) { Controllers.ReactToPost(c, db) })
+	protected.POST("/post-reaction/delete", func(c *gin.Context) { Controllers.RemovePostReaction(c, db) })
+	protected.POST("/smile/upload", func(c *gin.Context) { Controllers.UploadUserSmile(c, db) })
+	protected.GET("/smile/delete/:id", func(c *gin.Context) { Controllers.DeleteUserSmile(c, db) })
+	protected.GET("/admin/smile/list", func(c *gin.Context) { Controllers.GetSmileList(c, db) })
+	protected.POST("/admin/smile/update-category/:id", func(c *gin.Context) { Controllers.UpdateCategoryId(c, db) })
+	protected.POST("/episode/deactivate/:id", func(c *gin.Context) { Controllers.DeactivateEpisode(c, db) })
+	protected.POST("/episode/:id/status", func(c *gin.Context) { Controllers.UpdateEpisodeStatus(c, db) })
+	protected.POST("/episode/activate/:id", func(c *gin.Context) { Controllers.ActivateEpisode(c, db) })
+	protected.POST("/wanted-character/deactivate/:id", func(c *gin.Context) { Controllers.DeactivateWantedCharacter(c, db) })
+	protected.POST("/wanted-character/activate/:id", func(c *gin.Context) { Controllers.ActivateWantedCharacter(c, db) })
+	protected.POST("/character/decline/:id", func(c *gin.Context) { Controllers.DeclineCharacter(c, db) })
+	protected.POST("/user/archive", func(c *gin.Context) { Controllers.ArchiveAccount(c, db) })
+	protected.GET("/admin/workflow/list", func(c *gin.Context) { Controllers.AdminListWorkflows(c, db) })
+	protected.POST("/admin/workflow/create", func(c *gin.Context) { Controllers.AdminCreateWorkflow(c, db) })
+	protected.POST("/admin/workflow/update/:id", func(c *gin.Context) { Controllers.AdminUpdateWorkflow(c, db) })
+	protected.POST("/global-settings/update", func(c *gin.Context) { Controllers.UpdateGlobalSettings(c, db) })
+	protected.DELETE("/admin/workflow/delete/:id", func(c *gin.Context) { Controllers.AdminDeleteWorkflow(c, db) })
 	return r
 }
 

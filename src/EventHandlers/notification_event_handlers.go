@@ -3,11 +3,10 @@ package EventHandlers
 import (
 	"cuento-backend/src/Entities"
 	"cuento-backend/src/Events"
+	"cuento-backend/src/Logging"
 	"cuento-backend/src/Services"
-	"cuento-backend/src/Websockets"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"time"
 )
 
@@ -22,7 +21,7 @@ func RegisterNotificationEventHandlers() {
 		// Save notification to database
 		dataJSON, err := json.Marshal(event.Data)
 		if err != nil {
-			fmt.Printf("Error marshaling notification data: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error marshaling notification data: %v", err)
 			return
 		}
 
@@ -42,12 +41,16 @@ func RegisterNotificationEventHandlers() {
 			title = "New Post in Subscribed Topic"
 		case "ai_message":
 			title = "You have a message from AI"
+		case "playlist_proposal":
+			title = "Playlist proposed"
+		case "playlist_added":
+			title = "New scene playlist added"
 		}
 
 		res, err := db.Exec("INSERT INTO notifications (user_id, type, title, message, data, date_created, is_read) VALUES (?, ?, ?, ?, ?, NOW(), FALSE)",
 			event.UserID, event.Type, title, event.Message, dataJSON)
 		if err != nil {
-			fmt.Printf("Error saving notification to DB: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error saving notification to DB: %v", err)
 			return
 		}
 
@@ -65,19 +68,21 @@ func RegisterNotificationEventHandlers() {
 
 		notification := Entities.TypedNotification(base, dataJSON)
 
-		Websockets.MainHub.SendNotification(event.UserID, map[string]interface{}{
+		Services.SiteFor(db).Hub.SendNotification(event.UserID, map[string]interface{}{
 			"type": "notification",
 			"data": notification,
 		})
 
 		// Send push notification only if user is offline and not disabled for this type.
-		isConnected := Websockets.MainHub.IsUserConnected(event.UserID)
+		isConnected := Services.SiteFor(db).Hub.IsUserConnected(event.UserID)
 		if !isConnected {
 			var disablePush bool
-			_ = db.QueryRow(
+			if err := db.QueryRow(
 				"SELECT disable_push FROM user_notification_setting WHERE user_id = ? AND notification_type = ?",
 				event.UserID, event.Type,
-			).Scan(&disablePush)
+			).Scan(&disablePush); err != nil {
+				Services.LogDBError(db, "querying user_notification_setting", err)
+			}
 			if !disablePush {
 				go Services.SendPushToUser(db, event.UserID, event.Type, title, event.Message, event.Data)
 			}

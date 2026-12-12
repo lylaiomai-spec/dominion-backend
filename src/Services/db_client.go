@@ -2,39 +2,50 @@ package Services
 
 import (
 	"database/sql"
-	"log"
+	"errors"
+	"os"
 	"time"
 
 	"cuento-backend/config"
+	"cuento-backend/src/Logging"
 
 	_ "github.com/go-sql-driver/mysql"
 )
 
-var DB *sql.DB
-
-func InitDB() {
-	cfg := config.LoadDBConfig()
+// OpenDB connects to the database described by cfg.
+func OpenDB(cfg *config.DBConfig) *sql.DB {
 	dsn := cfg.DSN()
 
-	var err error
-	DB, err = sql.Open("mysql", dsn)
+	db, err := sql.Open("mysql", dsn)
 	if err != nil {
-		log.Fatalf("Error opening database: %v", err)
+		Logging.Errorf("", "Error opening database: %v", err)
+		os.Exit(1)
 	}
 
 	// Retry connection for Docker startup timing
 	for i := 0; i < 10; i++ {
-		err = DB.Ping()
+		err = db.Ping()
 		if err == nil {
 			break
 		}
-		log.Printf("Database not ready, retrying... (%d/10)", i+1)
+		Logging.Warnf("", "Database not ready, retrying... (%d/10)", i+1)
 		time.Sleep(2 * time.Second)
 	}
 
 	if err != nil {
-		log.Fatalf("Could not connect to database: %v", err)
+		Logging.Errorf("", "Could not connect to database: %v", err)
+		os.Exit(1)
 	}
 
-	log.Println("Successfully connected to the database")
+	Logging.Infof("", "Successfully connected to the database")
+	return db
+}
+
+// LogDBError logs err from a query or statement whose failure the caller can live with. A
+// missing row (sql.ErrNoRows) is not logged. The entry points at the caller's line.
+func LogDBError(db *sql.DB, action string, err error) {
+	if err == nil || errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	Logging.ErrorfDepth(1, InstanceOf(db), "%s: %v", action, err)
 }

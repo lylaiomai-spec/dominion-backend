@@ -5,6 +5,7 @@ import (
 	"cuento-backend/src/Services"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -121,6 +122,15 @@ func scanDraftFromRows(rows *sql.Rows) (PostDraftListResponse, error) {
 	return d, nil
 }
 
+// maxDraftIDLength is the width of post_drafts.draft_id and posts.from_draft_id.
+const maxDraftIDLength = 36
+
+// draftGroupUnpublished is true when no post was created from the draft group
+// whose id is bound to both placeholders. Saves that arrive after the post
+// (a request already in flight on submit) must not bring the draft back.
+const draftGroupUnpublished = `NOT EXISTS (SELECT 1 FROM posts WHERE from_draft_id = ?)
+	AND NOT EXISTS (SELECT 1 FROM post_drafts WHERE draft_id = ? AND is_published = 1)`
+
 const draftSelectFields = `id, draft_id, user_id, character_id, topic_id, date_created, is_manual, is_published, entity_id, entity_type, content`
 const draftListSelectFields = `id, draft_id, user_id, character_id, topic_id, date_created, is_manual, is_published, entity_id, entity_type`
 
@@ -155,14 +165,14 @@ func scanEntityDraftFromRows(rows *sql.Rows) (EntityDraftResponse, error) {
 func GetLatestPostDraft(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
 
 	topicID, err := strconv.ParseInt(c.Param("topic_id"), 10, 64)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid topic ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid topic ID")
 		c.Abort()
 		return
 	}
@@ -182,7 +192,7 @@ func GetLatestPostDraft(c *gin.Context, db *sql.DB) {
 		latestDraftID, userID,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to load draft group: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to load draft group: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -206,7 +216,7 @@ func GetLatestPostDraft(c *gin.Context, db *sql.DB) {
 func ListPostDrafts(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
@@ -217,7 +227,7 @@ func ListPostDrafts(c *gin.Context, db *sql.DB) {
 		draftID, userID,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to list drafts: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to list drafts: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -241,21 +251,21 @@ func ListPostDrafts(c *gin.Context, db *sql.DB) {
 func GetPostDraft(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
 
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid draft ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid draft ID")
 		c.Abort()
 		return
 	}
 
 	d, err := scanDraft(db.QueryRow(`SELECT `+draftSelectFields+` FROM post_drafts WHERE id = ? AND user_id = ?`, id, userID))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Draft not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Draft not found")
 		c.Abort()
 		return
 	}
@@ -266,14 +276,14 @@ func GetPostDraft(c *gin.Context, db *sql.DB) {
 func CreatePostDraft(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
 
 	var req CreatePostDraftRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -282,6 +292,11 @@ func CreatePostDraft(c *gin.Context, db *sql.DB) {
 	if req.DraftID != nil && *req.DraftID != "" {
 		draftID = *req.DraftID
 	}
+	if len(draftID) > maxDraftIDLength {
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid draft ID")
+		c.Abort()
+		return
+	}
 
 	entityType := "post"
 	if req.EntityType != nil && *req.EntityType != "" {
@@ -289,11 +304,18 @@ func CreatePostDraft(c *gin.Context, db *sql.DB) {
 	}
 
 	res, err := db.Exec(
-		`INSERT INTO post_drafts (draft_id, user_id, character_id, topic_id, is_manual, entity_type, entity_id, content) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO post_drafts (draft_id, user_id, character_id, topic_id, is_manual, entity_type, entity_id, content)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ? FROM DUAL WHERE `+draftGroupUnpublished,
 		draftID, userID, req.CharacterID, req.TopicID, req.IsManual, entityType, req.EntityID, req.Content,
+		draftID, draftID,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to create draft: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to create draft: "+err.Error())
+		c.Abort()
+		return
+	}
+	if inserted, _ := res.RowsAffected(); inserted == 0 {
+		Middlewares.Fail(c, http.StatusConflict, "Draft already published")
 		c.Abort()
 		return
 	}
@@ -301,7 +323,7 @@ func CreatePostDraft(c *gin.Context, db *sql.DB) {
 	newID, _ := res.LastInsertId()
 	d, err := scanDraft(db.QueryRow(`SELECT `+draftSelectFields+` FROM post_drafts WHERE id = ?`, newID))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch created draft"})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch created draft")
 		c.Abort()
 		return
 	}
@@ -312,75 +334,119 @@ func CreatePostDraft(c *gin.Context, db *sql.DB) {
 func UpdatePostDraft(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
 
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid draft ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid draft ID")
 		c.Abort()
 		return
 	}
 
 	var req UpdatePostDraftRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
 
-	if req.CharacterID != nil {
-		db.Exec(`UPDATE post_drafts SET character_id = ? WHERE id = ? AND user_id = ?`, *req.CharacterID, id, userID)
+	var draftID string
+	var isPublished bool
+	err = db.QueryRow(`SELECT draft_id, is_published FROM post_drafts WHERE id = ? AND user_id = ?`, id, userID).Scan(&draftID, &isPublished)
+	if err == sql.ErrNoRows {
+		Middlewares.Fail(c, http.StatusNotFound, "Draft not found")
+		c.Abort()
+		return
 	}
-	if req.TopicID != nil {
-		db.Exec(`UPDATE post_drafts SET topic_id = ? WHERE id = ? AND user_id = ?`, *req.TopicID, id, userID)
+	if err != nil {
+		Services.LogDBError(db, "loading post_drafts row", err)
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to load draft")
+		c.Abort()
+		return
 	}
-	if req.IsManual != nil {
-		db.Exec(`UPDATE post_drafts SET is_manual = ? WHERE id = ? AND user_id = ?`, *req.IsManual, id, userID)
+	if !isPublished {
+		if isPublished, err = draftGroupPublished(db, draftID); err != nil {
+			Services.LogDBError(db, "checking draft group published", err)
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to load draft")
+			c.Abort()
+			return
+		}
 	}
+	if isPublished {
+		Middlewares.Fail(c, http.StatusConflict, "Draft already published")
+		c.Abort()
+		return
+	}
+
+	var entityType *string
 	if req.EntityType != nil && *req.EntityType != "" {
-		db.Exec(`UPDATE post_drafts SET entity_type = ? WHERE id = ? AND user_id = ?`, *req.EntityType, id, userID)
+		entityType = req.EntityType
 	}
-	if req.Content != nil {
-		db.Exec(`UPDATE post_drafts SET content = ? WHERE id = ? AND user_id = ?`, *req.Content, id, userID)
+	// The publish condition is repeated here for a post created since the check above.
+	if _, err := db.Exec(
+		`UPDATE post_drafts SET
+			character_id = COALESCE(?, character_id),
+			topic_id = COALESCE(?, topic_id),
+			is_manual = COALESCE(?, is_manual),
+			entity_type = COALESCE(?, entity_type),
+			content = COALESCE(?, content)
+		WHERE id = ? AND user_id = ? AND is_published = 0
+			AND NOT EXISTS (SELECT 1 FROM posts WHERE from_draft_id = ?)`,
+		req.CharacterID, req.TopicID, req.IsManual, entityType, req.Content,
+		id, userID, draftID,
+	); err != nil {
+		Services.LogDBError(db, "updating post_drafts", err)
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to update draft")
+		c.Abort()
+		return
 	}
 
 	d, err := scanDraft(db.QueryRow(`SELECT `+draftSelectFields+` FROM post_drafts WHERE id = ? AND user_id = ?`, id, userID))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Draft not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Draft not found")
 		c.Abort()
 		return
 	}
 	c.JSON(http.StatusOK, d)
 }
 
+// draftGroupPublished reports whether a post was created from the draft group.
+func draftGroupPublished(db *sql.DB, draftID string) (bool, error) {
+	var published bool
+	if err := db.QueryRow(`SELECT NOT (`+draftGroupUnpublished+`)`, draftID, draftID).Scan(&published); err != nil {
+		return false, fmt.Errorf("checking draft group %s published: %w", draftID, err)
+	}
+	return published, nil
+}
+
 // DeletePostDraft deletes a single draft version.
 func DeletePostDraft(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
 
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid draft ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid draft ID")
 		c.Abort()
 		return
 	}
 
 	res, err := db.Exec(`DELETE FROM post_drafts WHERE id = ? AND user_id = ?`, id, userID)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to delete draft: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to delete draft: "+err.Error())
 		c.Abort()
 		return
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Draft not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Draft not found")
 		c.Abort()
 		return
 	}
@@ -391,14 +457,14 @@ func DeletePostDraft(c *gin.Context, db *sql.DB) {
 func GetLatestEntityDraft(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
 
 	entityType := c.Param("entity_type")
 	if entityType != "character" && entityType != "wanted_character" && entityType != "character_profile" {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid entity type: must be character, wanted_character, or character_profile"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid entity type: must be character, wanted_character, or character_profile")
 		c.Abort()
 		return
 	}
@@ -428,7 +494,7 @@ func GetLatestEntityDraft(c *gin.Context, db *sql.DB) {
 		latestDraftID, userID,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to load draft group: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to load draft group: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -452,7 +518,7 @@ func GetLatestEntityDraft(c *gin.Context, db *sql.DB) {
 func DeletePostDraftGroup(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
@@ -460,7 +526,7 @@ func DeletePostDraftGroup(c *gin.Context, db *sql.DB) {
 	draftID := c.Param("draft_id")
 	_, err := db.Exec(`DELETE FROM post_drafts WHERE draft_id = ? AND user_id = ?`, draftID, userID)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to delete draft: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to delete draft: "+err.Error())
 		c.Abort()
 		return
 	}

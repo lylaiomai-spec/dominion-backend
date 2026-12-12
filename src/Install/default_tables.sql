@@ -112,6 +112,9 @@ INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser
 VALUES ('allow_guests_create_factions', 'y', 0);
 
 INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
+VALUES ('use_character_list_order', 'n', 0);
+
+INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
 VALUES ('allow_users_create_claims', 'y', 0);
 
 INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
@@ -143,18 +146,6 @@ VALUES ('ai_name', '', 1);
 
 INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
 VALUES ('ai_model', '', 1);
-
-INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
-VALUES ('github_token', '', 1);
-
-INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
-VALUES ('github_owner', '', 1);
-
-INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
-VALUES ('github_repo', '', 1);
-
-INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
-VALUES ('github_branch', '', 1);
 
 INSERT IGNORE INTO global_settings (setting_name, setting_value, needs_superuser)
 VALUES ('use_rating_system', 'y', 0);
@@ -330,7 +321,9 @@ CREATE TABLE posts (
                        is_deleted TINYINT NULL,
                        is_gm_post TINYINT(1) NULL,
                        idempotency_key VARCHAR(255) NULL,
+                       from_draft_id VARCHAR(36) NULL,
                        UNIQUE KEY uq_posts_idempotency_key (idempotency_key),
+                       INDEX idx_posts_from_draft_id (from_draft_id),
                        CONSTRAINT fk_posts_topic
                            FOREIGN KEY (topic_id) REFERENCES topics (id) ON DELETE CASCADE,
                        CONSTRAINT fk_posts_user
@@ -501,7 +494,53 @@ create table factions
     root_id                          int          null,
     faction_status                   int default 2 not null,
     free_format_date_id              int          null,
+    character_list_order             int          null,
     constraint fk_factions_free_format_date foreign key (free_format_date_id) references free_format_date_settings (id) on delete set null
+);
+
+create table chronologies
+(
+    id                        int auto_increment primary key,
+    title                     varchar(255) not null,
+    faction_id                int          null,
+    free_format_date_id       int          not null,
+    episode_date_field        varchar(255) null,
+    episode_description_field varchar(255) null,
+    created_by                int          not null,
+    created_at                datetime     default CURRENT_TIMESTAMP not null,
+    index idx_chronologies_faction (faction_id),
+    constraint fk_chronologies_faction foreign key (faction_id) references factions (id) on delete set null,
+    constraint fk_chronologies_free_format_date foreign key (free_format_date_id) references free_format_date_settings (id)
+);
+
+create table chronology_events
+(
+    id            bigint unsigned auto_increment primary key,
+    chronology_id int             not null,
+    episode_id    bigint unsigned null,
+    title         varchar(255)    null,
+    date          json            null,
+    date_sort     bigint          null,
+    description   text            null,
+    override_description tinyint(1) default 0 not null,
+    is_event_group tinyint(1)     default 0 not null,
+    parent_event_group bigint unsigned null,
+    level         tinyint unsigned default 0 not null,
+    created_by    int             not null,
+    created_at    datetime        default CURRENT_TIMESTAMP not null,
+    constraint chronology_events_episode_unique unique (chronology_id, episode_id),
+    index idx_chronology_events_sort (chronology_id, date_sort),
+    constraint fk_chronology_events_chronology foreign key (chronology_id) references chronologies (id) on delete cascade,
+    constraint fk_chronology_events_episode foreign key (episode_id) references episode_base (id) on delete cascade
+);
+
+create table chronology_event_characters
+(
+    event_id     bigint unsigned not null,
+    character_id bigint unsigned not null,
+    primary key (event_id, character_id),
+    constraint fk_chronology_event_characters_event foreign key (event_id) references chronology_events (id) on delete cascade,
+    constraint fk_chronology_event_characters_character foreign key (character_id) references character_base (id) on delete cascade
 );
 
 create table character_faction
@@ -937,7 +976,9 @@ create table smiles
     text_form   varchar(50)  null,
     url         varchar(255) not null,
     category_id int          null,
-    constraint fk_smiles_category foreign key (category_id) references smile_category (id) on delete set null
+    user_id     int          null,
+    constraint fk_smiles_category foreign key (category_id) references smile_category (id) on delete set null,
+    constraint fk_smiles_user foreign key (user_id) references users (id) on delete cascade
 );
 
 create table lore_pages
@@ -1232,8 +1273,12 @@ CREATE TABLE locales
     front_end_file_name VARCHAR(100) NOT NULL,
     back_end_file_name  VARCHAR(100) NOT NULL,
     is_installed        TINYINT(1)   NOT NULL DEFAULT 0,
+    -- Unused since runtime locales. Kept because update-db never drops columns, so updated forums
+    -- still have them, and the platform import refuses a dump with columns this schema lacks.
     installed_file_size_fe BIGINT NULL DEFAULT NULL,
-    installed_file_size_be BIGINT NULL DEFAULT NULL
+    installed_file_size_be BIGINT NULL DEFAULT NULL,
+    frontend_translations MEDIUMTEXT NULL DEFAULT NULL,
+    backend_translations  MEDIUMTEXT NULL DEFAULT NULL
 );
 
 INSERT IGNORE INTO locales (human_name, code, front_end_file_name, back_end_file_name, is_installed) VALUES
@@ -1418,6 +1463,57 @@ create table user_topic_subscription
     primary key (user_id, topic_id),
     constraint fk_user_topic_sub_user  foreign key (user_id)  references users  (id) on delete cascade,
     constraint fk_user_topic_sub_topic foreign key (topic_id) references topics (id) on delete cascade
+);
+
+create table playlists
+(
+    id         int auto_increment primary key,
+    name       varchar(255) not null,
+    created_by int          not null,
+    created_at datetime     default CURRENT_TIMESTAMP not null,
+    index idx_playlists_created_by (created_by),
+    constraint fk_playlists_user foreign key (created_by) references users (id) on delete cascade
+);
+
+create table playlist_entries
+(
+    id          int auto_increment primary key,
+    playlist_id int           not null,
+    title       varchar(255)  null,
+    url         varchar(2048) not null,
+    source_site varchar(32)   null,
+    position    int           not null,
+    created_at  datetime      default CURRENT_TIMESTAMP not null,
+    index idx_playlist_entries_position (playlist_id, position),
+    constraint fk_playlist_entries_playlist foreign key (playlist_id) references playlists (id) on delete cascade
+);
+
+-- Exactly one of character_id / wanted_character_id / episode_id is set (the service enforces it too).
+create table playlist_associations
+(
+    id                  int auto_increment primary key,
+    playlist_id         int             not null,
+    character_id        bigint unsigned null,
+    wanted_character_id int             null,
+    episode_id          bigint unsigned null,
+    status              varchar(16)     not null,
+    proposed_by         int             not null,
+    reviewed_by         int             null,
+    created_at          datetime        default CURRENT_TIMESTAMP not null,
+    reviewed_at         datetime        null,
+    constraint playlist_associations_character_unique unique (playlist_id, character_id),
+    constraint playlist_associations_wanted_unique unique (playlist_id, wanted_character_id),
+    constraint playlist_associations_episode_unique unique (playlist_id, episode_id),
+    index idx_playlist_associations_character (character_id),
+    index idx_playlist_associations_wanted (wanted_character_id),
+    index idx_playlist_associations_episode (episode_id),
+    constraint fk_playlist_associations_playlist foreign key (playlist_id) references playlists (id) on delete cascade,
+    constraint fk_playlist_associations_character foreign key (character_id) references character_base (id) on delete cascade,
+    constraint fk_playlist_associations_wanted foreign key (wanted_character_id) references wanted_character_base (id) on delete cascade,
+    constraint fk_playlist_associations_episode foreign key (episode_id) references episode_base (id) on delete cascade,
+    constraint fk_playlist_associations_proposer foreign key (proposed_by) references users (id) on delete cascade,
+    constraint fk_playlist_associations_reviewer foreign key (reviewed_by) references users (id) on delete set null,
+    constraint playlist_associations_one_target check ((character_id is not null) + (wanted_character_id is not null) + (episode_id is not null) = 1)
 );
 
 -- Admin-initiated password reset: stores the one-time 6-digit PIN and the

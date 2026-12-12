@@ -2,7 +2,9 @@ package Services
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image/jpeg"
@@ -10,19 +12,11 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/disintegration/imaging"
 	"github.com/gabriel-vasile/mimetype"
 	_ "golang.org/x/image/webp"
 )
-
-var localImageDir = func() string {
-	if v := os.Getenv("LOCAL_IMAGE_DIR"); v != "" {
-		return strings.TrimRight(v, "/")
-	}
-	return "../frontend/avatars"
-}()
 
 const maxAvatarInputBytes = 10 << 20 // 10 MB
 
@@ -40,7 +34,7 @@ func SaveUserAvatar(data []byte, userID int, db *sql.DB) (string, error) {
 	lessStr, _ := GetGlobalSetting("user_avatar_less", db)
 	w, _ := strconv.Atoi(wStr)
 	h, _ := strconv.Atoi(hStr)
-	return saveAvatar(data, "user", userID, w, h, lessStr == "y")
+	return saveAvatar(SiteFor(db).AvatarDir, data, "user", userID, w, h, lessStr == "y")
 }
 
 func SaveCharacterAvatar(data []byte, characterID int, db *sql.DB) (string, error) {
@@ -48,7 +42,7 @@ func SaveCharacterAvatar(data []byte, characterID int, db *sql.DB) (string, erro
 	hStr, _ := GetGlobalSetting("character_avatar_height", db)
 	w, _ := strconv.Atoi(wStr)
 	h, _ := strconv.Atoi(hStr)
-	return saveAvatar(data, "character", characterID, w, h, false)
+	return saveAvatar(SiteFor(db).AvatarDir, data, "character", characterID, w, h, false)
 }
 
 func SaveCharacterProfileAvatar(data []byte, profileID int, db *sql.DB) (string, error) {
@@ -56,10 +50,10 @@ func SaveCharacterProfileAvatar(data []byte, profileID int, db *sql.DB) (string,
 	hStr, _ := GetGlobalSetting("user_avatar_height", db)
 	w, _ := strconv.Atoi(wStr)
 	h, _ := strconv.Atoi(hStr)
-	return saveAvatar(data, "character_profile", profileID, w, h, false)
+	return saveAvatar(SiteFor(db).AvatarDir, data, "character_profile", profileID, w, h, false)
 }
 
-func saveAvatar(data []byte, subdir string, id int, width, height int, less bool) (string, error) {
+func saveAvatar(avatarDir string, data []byte, subdir string, id int, width, height int, less bool) (string, error) {
 	if len(data) > maxAvatarInputBytes {
 		return "", errors.New("image exceeds maximum allowed size of 10 MB")
 	}
@@ -93,7 +87,7 @@ func saveAvatar(data []byte, subdir string, id int, width, height int, less bool
 		return "", errors.New("failed to encode image")
 	}
 
-	dir := filepath.Join(localImageDir, subdir)
+	dir := filepath.Join(avatarDir, subdir)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create storage directory: %w", err)
 	}
@@ -109,7 +103,14 @@ func saveAvatar(data []byte, subdir string, id int, width, height int, less bool
 		_ = err
 	}
 
-	return "/avatars/" + subdir + "/" + filename, nil
+	return avatarURL(subdir, filename, buf.Bytes()), nil
+}
+
+// avatarURL returns the public URL of a saved avatar. The file name never changes, so the
+// URL carries a hash of the image: a new upload gets a new URL and browsers drop the cached copy.
+func avatarURL(subdir, filename string, image []byte) string {
+	sum := sha256.Sum256(image)
+	return "/avatars/" + subdir + "/" + filename + "?v=" + hex.EncodeToString(sum[:6])
 }
 
 func chownWwwData(path string) error {

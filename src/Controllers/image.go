@@ -12,29 +12,19 @@ import (
 
 func UploadImage(c *gin.Context, db *sql.DB) {
 	if val, _ := Services.GetGlobalSetting("use_image_uploading", db); val != "y" {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "Image uploading is disabled"})
+		Middlewares.Fail(c, http.StatusForbidden, "Image uploading is disabled")
 		c.Abort()
 		return
 	}
 
-	file, _, err := c.Request.FormFile("file")
-	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "file field is required"})
-		c.Abort()
-		return
-	}
-	defer file.Close()
-
-	imageData, err := io.ReadAll(file)
-	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to read file"})
-		c.Abort()
+	imageData, ok := readUploadedFile(c)
+	if !ok {
 		return
 	}
 
 	result, err := Services.UploadImageToImgbb(imageData, db)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to upload image: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to upload image: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -46,7 +36,7 @@ func UploadImage(c *gin.Context, db *sql.DB) {
 		result.URL, result.ThumbnailURL, userID, result.DeleteURL,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to save image: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to save image: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -56,4 +46,23 @@ func UploadImage(c *gin.Context, db *sql.DB) {
 		"url":           result.URL,
 		"thumbnail_url": result.ThumbnailURL,
 	})
+}
+
+// readUploadedFile reads the multipart "file" field; on failure it writes the error response and returns false.
+func readUploadedFile(c *gin.Context) ([]byte, bool) {
+	file, _, err := c.Request.FormFile("file")
+	if err != nil {
+		Middlewares.Fail(c, http.StatusBadRequest, "file field is required")
+		c.Abort()
+		return nil, false
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(file)
+	if err != nil {
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to read file")
+		c.Abort()
+		return nil, false
+	}
+	return data, true
 }

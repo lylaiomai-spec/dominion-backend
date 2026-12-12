@@ -3,14 +3,14 @@ package Middlewares
 import (
 	"cuento-backend/src/Router"
 	"cuento-backend/src/Services"
-	"database/sql"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 )
 
-func PermissionsMiddleware(db *sql.DB) gin.HandlerFunc {
+func PermissionsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		db := Services.SiteFrom(c).DB
 		// Get user ID from context, default to 0 (guest) if not present
 		userID := Services.GetUserIdFromContext(c)
 
@@ -33,7 +33,7 @@ func PermissionsMiddleware(db *sql.DB) gin.HandlerFunc {
 		var count int
 		err := db.QueryRow(query, userID, endpointPath).Scan(&count)
 		if err != nil {
-			_ = c.Error(&AppError{Code: http.StatusInternalServerError, Message: "Failed to check permissions"})
+			Fail(c, http.StatusInternalServerError, "Failed to check permissions")
 			c.Abort()
 			return
 		}
@@ -48,7 +48,7 @@ func PermissionsMiddleware(db *sql.DB) gin.HandlerFunc {
 				}
 			}
 
-			_ = c.Error(&AppError{Code: http.StatusForbidden, Message: "User does not have access to " + description})
+			Fail(c, http.StatusForbidden, "User does not have access to "+description)
 			c.Abort()
 			return
 		}

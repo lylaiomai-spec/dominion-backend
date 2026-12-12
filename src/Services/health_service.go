@@ -2,9 +2,9 @@ package Services
 
 import (
 	"bufio"
+	"cuento-backend/src/Logging"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"net/http"
 	"os"
@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -24,10 +23,9 @@ const (
 )
 
 var (
-	prevCPUSample       *cpuSample
-	prevCaddySample     *caddySample
-	wsConnectionCounter func() int
-	caddyMetricsURL     string
+	prevCPUSample   *cpuSample
+	prevCaddySample *caddySample
+	caddyMetricsURL string
 )
 
 // --- Subscriber / broadcaster plumbing ---
@@ -39,40 +37,47 @@ type HealthUpdate struct {
 	WS   map[string]HealthWSEntry   `json:"ws"`
 }
 
-var (
-	healthSubscribers   = map[int]bool{}
-	healthSubscribersMu sync.Mutex
-	healthBroadcaster   func(HealthUpdate)
-)
-
-func SetHealthBroadcaster(fn func(HealthUpdate)) {
-	healthBroadcaster = fn
+// SubscribeHealth makes userID receive health_update messages on this site.
+func (s *Site) SubscribeHealth(userID int) {
+	s.healthSubscribers.Lock()
+	s.healthSubscribers.ids[userID] = true
+	s.healthSubscribers.Unlock()
 }
 
-func SetWSConnectionCounter(fn func() int) {
-	wsConnectionCounter = fn
+func (s *Site) UnsubscribeHealth(userID int) {
+	s.healthSubscribers.Lock()
+	delete(s.healthSubscribers.ids, userID)
+	s.healthSubscribers.Unlock()
 }
 
-func SubscribeHealth(userID int) {
-	healthSubscribersMu.Lock()
-	healthSubscribers[userID] = true
-	healthSubscribersMu.Unlock()
-}
-
-func UnsubscribeHealth(userID int) {
-	healthSubscribersMu.Lock()
-	delete(healthSubscribers, userID)
-	healthSubscribersMu.Unlock()
-}
-
-func GetHealthSubscribers() []int {
-	healthSubscribersMu.Lock()
-	defer healthSubscribersMu.Unlock()
-	ids := make([]int, 0, len(healthSubscribers))
-	for id := range healthSubscribers {
+func (s *Site) healthSubscriberIDs() []int {
+	s.healthSubscribers.Lock()
+	defer s.healthSubscribers.Unlock()
+	ids := make([]int, 0, len(s.healthSubscribers.ids))
+	for id := range s.healthSubscribers.ids {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// broadcastHealth sends a server health sample to every site's subscribers.
+func broadcastHealth(update HealthUpdate) {
+	for _, site := range AllSites() {
+		if ids := site.healthSubscriberIDs(); len(ids) > 0 {
+			site.Hub.BroadcastToUsers(ids, map[string]interface{}{
+				"type": "health_update",
+				"data": update,
+			})
+		}
+	}
+}
+
+func totalWSConnections() int {
+	total := 0
+	for _, site := range AllSites() {
+		total += site.Hub.ConnectionCount()
+	}
+	return total
 }
 
 // --- Init ---
@@ -84,7 +89,7 @@ func InitHealthMonitor() {
 	}
 
 	if err := os.MkdirAll(healthLogDir, 0755); err != nil {
-		log.Printf("Health monitor: failed to create log directory: %v", err)
+		Logging.Errorf("", "Health monitor: failed to create log directory: %v", err)
 		return
 	}
 
@@ -339,10 +344,7 @@ func runHealthCheck() {
 	}
 
 	// WS active connections
-	var wsActive string
-	if wsConnectionCounter != nil {
-		wsActive = strconv.Itoa(wsConnectionCounter())
-	}
+	wsActive := strconv.Itoa(totalWSConnections())
 
 	row := fmt.Sprintf("%s,%s,%s,%s,%s,%s,%s,%s\n",
 		ts,
@@ -360,46 +362,44 @@ func runHealthCheck() {
 
 	f, err := os.OpenFile(csvPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
-		log.Printf("Health monitor: failed to open CSV file: %v", err)
+		Logging.Errorf("", "Health monitor: failed to open CSV file: %v", err)
 		return
 	}
 	defer f.Close()
 
 	if isNew {
 		if _, err := f.WriteString(healthCSVHeader); err != nil {
-			log.Printf("Health monitor: failed to write CSV header: %v", err)
+			Logging.Errorf("", "Health monitor: failed to write CSV header: %v", err)
 			return
 		}
 	}
 	if _, err := f.WriteString(row); err != nil {
-		log.Printf("Health monitor: failed to write CSV row: %v", err)
+		Logging.Errorf("", "Health monitor: failed to write CSV row: %v", err)
 	}
 
-	if healthBroadcaster != nil {
-		update := HealthUpdate{
-			RAM:  map[string]HealthRAMEntry{},
-			CPU:  map[string]HealthCPUEntry{},
-			HTTP: map[string]HealthHTTPEntry{},
-			WS:   map[string]HealthWSEntry{},
-		}
-		if memErr == nil {
-			update.RAM[ts] = HealthRAMEntry{Total: mem.Total, Used: mem.Used, Available: mem.Available}
-		}
-		if cpuPct != "" {
-			if pct, err := strconv.ParseFloat(cpuPct, 64); err == nil {
-				update.CPU[ts] = HealthCPUEntry{Pct: pct}
-			}
-		}
-		if httpRequests != "" {
-			reqs, _ := strconv.ParseInt(httpRequests, 10, 64)
-			update.HTTP[ts] = HealthHTTPEntry{Requests: reqs, LatencyBuckets: decodeBuckets(httpBuckets)}
-		}
-		if wsActive != "" {
-			active, _ := strconv.Atoi(wsActive)
-			update.WS[ts] = HealthWSEntry{Active: active}
-		}
-		go healthBroadcaster(update)
+	update := HealthUpdate{
+		RAM:  map[string]HealthRAMEntry{},
+		CPU:  map[string]HealthCPUEntry{},
+		HTTP: map[string]HealthHTTPEntry{},
+		WS:   map[string]HealthWSEntry{},
 	}
+	if memErr == nil {
+		update.RAM[ts] = HealthRAMEntry{Total: mem.Total, Used: mem.Used, Available: mem.Available}
+	}
+	if cpuPct != "" {
+		if pct, err := strconv.ParseFloat(cpuPct, 64); err == nil {
+			update.CPU[ts] = HealthCPUEntry{Pct: pct}
+		}
+	}
+	if httpRequests != "" {
+		reqs, _ := strconv.ParseInt(httpRequests, 10, 64)
+		update.HTTP[ts] = HealthHTTPEntry{Requests: reqs, LatencyBuckets: decodeBuckets(httpBuckets)}
+	}
+	if wsActive != "" {
+		active, _ := strconv.Atoi(wsActive)
+		update.WS[ts] = HealthWSEntry{Active: active}
+	}
+	go broadcastHealth(update)
 
 	pruneOldHealthLogs()
 }
@@ -441,7 +441,10 @@ func ReadHealthData(start, end time.Time) HealthData {
 		WS:   map[string]HealthWSEntry{},
 	}
 
-	for day := start.Truncate(24 * time.Hour); !day.After(end.Truncate(24 * time.Hour)); day = day.Add(24 * time.Hour) {
+	// The monitor names day files by the server's local date, so walk local dates (Truncate
+	// would give UTC midnights and miss files on servers not on UTC).
+	first := start.In(time.Local)
+	for day := time.Date(first.Year(), first.Month(), first.Day(), 0, 0, 0, 0, time.Local); !day.After(end); day = day.AddDate(0, 0, 1) {
 		csvPath := filepath.Join(healthLogDir, fmt.Sprintf("health_%s.csv", day.Format("2006-01-02")))
 		f, err := os.Open(csvPath)
 		if err != nil {

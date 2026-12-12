@@ -3,8 +3,8 @@ package EventHandlers
 import (
 	"cuento-backend/src/Entities"
 	"cuento-backend/src/Events"
+	"cuento-backend/src/Logging"
 	"cuento-backend/src/Services"
-	"cuento-backend/src/Websockets"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -24,7 +24,7 @@ func RegisterDirectChatEventHandlers() {
 		var avatar *string
 		err := db.QueryRow("SELECT username, avatar FROM users WHERE id = ?", event.SenderID).Scan(&username, &avatar)
 		if err != nil {
-			fmt.Printf("Error fetching sender info for direct message event: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error fetching sender info for direct message event: %v", err)
 			return
 		}
 
@@ -34,7 +34,7 @@ func RegisterDirectChatEventHandlers() {
 			event.ChatID,
 		)
 		if err != nil {
-			fmt.Printf("Error fetching direct chat participants: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error fetching direct chat participants: %v", err)
 			return
 		}
 		defer rows.Close()
@@ -76,11 +76,11 @@ func RegisterDirectChatEventHandlers() {
 				},
 			}
 
-			Websockets.MainHub.SendNotification(participantID, wsNotification)
+			Services.SiteFor(db).Hub.SendNotification(participantID, wsNotification)
 
 			// For receivers (not the sender), create a DB notification unless they have this specific chat open
 			if participantID != event.SenderID {
-				activity := Services.ActivityStorage.GetUserActivity(participantID)
+				activity := Services.SiteFor(db).Activity.GetUserActivity(participantID)
 				isViewingThisChat := activity != nil &&
 					activity.CurrentPageType == "direct_chat" &&
 					activity.CurrentPageId == chatIDStr
@@ -89,7 +89,7 @@ func RegisterDirectChatEventHandlers() {
 					notification := saveDirectMessageNotification(db, participantID, event.ChatID, username, avatar)
 					if activity != nil && notification != nil {
 						// User is online but not viewing this chat — send via WebSocket.
-						Websockets.MainHub.SendNotification(participantID, map[string]interface{}{
+						Services.SiteFor(db).Hub.SendNotification(participantID, map[string]interface{}{
 							"type": "notification",
 							"data": notification,
 						})
@@ -97,10 +97,12 @@ func RegisterDirectChatEventHandlers() {
 						// User is offline — send a push with chat_id so the client can
 						// deep-link directly to the conversation.
 						var disablePush bool
-						_ = db.QueryRow(
+						if err := db.QueryRow(
 							"SELECT disable_push FROM user_notification_setting WHERE user_id = ? AND notification_type = 'direct_message'",
 							participantID,
-						).Scan(&disablePush)
+						).Scan(&disablePush); err != nil {
+							Services.LogDBError(db, "querying user_notification_setting", err)
+						}
 						if !disablePush {
 							go Services.SendPushToUser(
 								db, participantID, "direct_message", "New direct message",
@@ -123,7 +125,7 @@ func saveDirectMessageNotification(db *sql.DB, receiverID int, chatID int, sende
 		Avatar:   senderAvatar,
 	})
 	if err != nil {
-		fmt.Printf("Error marshaling direct message notification data: %v\n", err)
+		Logging.Errorf(Services.InstanceOf(db), "Error marshaling direct message notification data: %v", err)
 		return nil
 	}
 
@@ -132,7 +134,7 @@ func saveDirectMessageNotification(db *sql.DB, receiverID int, chatID int, sende
 		receiverID, message, dataJSON,
 	)
 	if err != nil {
-		fmt.Printf("Error saving direct message notification to DB: %v\n", err)
+		Logging.Errorf(Services.InstanceOf(db), "Error saving direct message notification to DB: %v", err)
 		return nil
 	}
 

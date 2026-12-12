@@ -27,7 +27,7 @@ type QdrantCursorItem struct {
 func GetQdrantCursors(c *gin.Context, db *sql.DB) {
 	rows, err := db.Query("SELECT bucket, last_id, date_ingested FROM qdrant_ingest_cursor")
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch cursors: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch cursors: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -40,7 +40,6 @@ func GetQdrantCursors(c *gin.Context, db *sql.DB) {
 			cursorMap[item.Bucket] = &item
 		}
 	}
-
 
 	result := make([]QdrantCursorItem, 0, len(Services.AllSonicBuckets))
 	for _, bucket := range Services.AllSonicBuckets {
@@ -62,12 +61,13 @@ func GetQdrantCursors(c *gin.Context, db *sql.DB) {
 
 // GetQdrantCollectionStatus returns the number of indexed vectors per bucket.
 func GetQdrantCollectionStatus(c *gin.Context) {
-	if !Services.QdrantAvailable() {
+	site := Services.SiteFrom(c)
+	if !Services.QdrantAvailable(site) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Qdrant is not available"})
 		return
 	}
 
-	status := Services.GetQdrantCollectionCounts()
+	status := Services.GetQdrantCollectionCounts(site)
 	c.JSON(http.StatusOK, status)
 }
 
@@ -78,13 +78,13 @@ func QdrantCatchUpBucket(c *gin.Context, db *sql.DB) {
 	bucket := c.Param("bucket")
 
 	if !isKnownQdrantBucket(bucket) {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Unknown bucket: " + bucket})
+		Middlewares.Fail(c, http.StatusBadRequest, "Unknown bucket: "+bucket)
 		c.Abort()
 		return
 	}
 
-	if !Services.QdrantAvailable() {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusServiceUnavailable, Message: "Qdrant is not available"})
+	if !Services.QdrantAvailable(Services.SiteFor(db)) {
+		Middlewares.Fail(c, http.StatusServiceUnavailable, "Qdrant is not available")
 		c.Abort()
 		return
 	}
@@ -93,7 +93,9 @@ func QdrantCatchUpBucket(c *gin.Context, db *sql.DB) {
 	if q := c.Query("from_id"); q != "" {
 		fromID, _ = strconv.ParseInt(q, 10, 64)
 	} else {
-		_ = db.QueryRow("SELECT last_id FROM qdrant_ingest_cursor WHERE bucket = ?", bucket).Scan(&fromID)
+		if err := db.QueryRow("SELECT last_id FROM qdrant_ingest_cursor WHERE bucket = ?", bucket).Scan(&fromID); err != nil {
+			Services.LogDBError(db, "querying qdrant_ingest_cursor", err)
+		}
 	}
 
 	var count int
@@ -107,17 +109,19 @@ func QdrantCatchUpBucket(c *gin.Context, db *sql.DB) {
 	}
 
 	if ingestErr != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: ingestErr.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, ingestErr.Error())
 		c.Abort()
 		return
 	}
 
 	if count > 0 {
-		_, _ = db.Exec(
+		if _, err := db.Exec(
 			`INSERT INTO qdrant_ingest_cursor (bucket, last_id, date_ingested) VALUES (?, ?, NOW())
 			 ON DUPLICATE KEY UPDATE last_id = VALUES(last_id), date_ingested = VALUES(date_ingested)`,
 			bucket, lastID,
-		)
+		); err != nil {
+			Services.LogDBError(db, "inserting into qdrant_ingest_cursor", err)
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -152,7 +156,7 @@ func qdrantIngestPostBucket(bucket string, fromID int64, db *sql.DB) (lastID int
 		if err := rows.Scan(&id, &text); err != nil {
 			continue
 		}
-		if err := Services.QdrantPush(bucket, strconv.FormatInt(id, 10), text); err != nil {
+		if err := Services.QdrantPush(Services.SiteFor(db), bucket, strconv.FormatInt(id, 10), text); err != nil {
 			return lastID, count, fmt.Errorf("failed to push post %d: %w", id, err)
 		}
 		if id > lastID {
@@ -190,7 +194,7 @@ func qdrantIngestFlattenedBucket(bucket, entityName string, fromID int64, db *sq
 		if err != nil || doc == "" {
 			continue
 		}
-		if err := Services.QdrantPush(bucket, strconv.FormatInt(id, 10), doc); err != nil {
+		if err := Services.QdrantPush(Services.SiteFor(db), bucket, strconv.FormatInt(id, 10), doc); err != nil {
 			return lastID, count, fmt.Errorf("failed to push %s %d: %w", entityName, id, err)
 		}
 		if id > lastID {
@@ -273,7 +277,7 @@ type SubforumBucketRow struct {
 func GetVectorSearchMatrix(c *gin.Context, db *sql.DB) {
 	subRows, err := db.Query(`SELECT id, COALESCE(name, '') FROM subforums ORDER BY position, id`)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, err.Error())
 		c.Abort()
 		return
 	}
@@ -297,7 +301,7 @@ func GetVectorSearchMatrix(c *gin.Context, db *sql.DB) {
 
 	enabledRows, err := db.Query(`SELECT subforum_id, bucket FROM vector_search_bucket_subforum`)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, err.Error())
 		c.Abort()
 		return
 	}
@@ -331,14 +335,14 @@ type vectorSearchEntry struct {
 func UpdateVectorSearchMatrix(c *gin.Context, db *sql.DB) {
 	var entries []vectorSearchEntry
 	if err := c.ShouldBindJSON(&entries); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid body: "+err.Error())
 		c.Abort()
 		return
 	}
 
 	for _, e := range entries {
 		if !isKnownQdrantBucket(e.Bucket) {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Unknown bucket: " + e.Bucket})
+			Middlewares.Fail(c, http.StatusBadRequest, "Unknown bucket: "+e.Bucket)
 			c.Abort()
 			return
 		}
@@ -346,14 +350,14 @@ func UpdateVectorSearchMatrix(c *gin.Context, db *sql.DB) {
 
 	tx, err := db.Begin()
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, err.Error())
 		c.Abort()
 		return
 	}
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(`DELETE FROM vector_search_bucket_subforum`); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, err.Error())
 		c.Abort()
 		return
 	}
@@ -363,14 +367,14 @@ func UpdateVectorSearchMatrix(c *gin.Context, db *sql.DB) {
 			`INSERT INTO vector_search_bucket_subforum (subforum_id, bucket) VALUES (?, ?)`,
 			e.SubforumID, e.Bucket,
 		); err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, err.Error())
 			c.Abort()
 			return
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, err.Error())
 		c.Abort()
 		return
 	}

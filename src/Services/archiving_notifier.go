@@ -1,10 +1,11 @@
 package Services
 
 import (
+	"context"
 	"cuento-backend/src/Entities"
 	"cuento-backend/src/Events"
+	"cuento-backend/src/Logging"
 	"database/sql"
-	"log"
 	"time"
 )
 
@@ -17,7 +18,7 @@ func runAbsenceStartedNotifications(db *sql.DB) {
 		  AND au.start_notified = 0`,
 	)
 	if err != nil {
-		log.Printf("Absence started notifications: failed to query: %v", err)
+		Logging.Errorf(InstanceOf(db), "Absence started notifications: failed to query: %v", err)
 		return
 	}
 	defer rows.Close()
@@ -37,7 +38,7 @@ func runAbsenceStartedNotifications(db *sql.DB) {
 
 	for _, a := range absences {
 		if _, err := db.Exec("UPDATE absent_users SET start_notified = 1 WHERE id = ?", a.id); err != nil {
-			log.Printf("Absence started notifications: failed to mark notified for absence %d: %v", a.id, err)
+			Logging.Errorf(InstanceOf(db), "Absence started notifications: failed to mark notified for absence %d: %v", a.id, err)
 			continue
 		}
 		Events.Publish(db, Events.UserAbsenceStarted, Events.UserAbsenceStartedEvent{
@@ -56,7 +57,7 @@ const absenceRecalculationLookbackDays = 7
 // StartArchivingNotifier runs the daily jobs once at startup, so a restart catches up on a
 // missed run, and then every day at 09:00 UTC. Every job is safe to repeat on the same day.
 func StartArchivingNotifier(db *sql.DB) {
-	go func() {
+	SiteFor(db).Go(func(ctx context.Context) {
 		RunDailyArchivingJobs(db)
 
 		now := time.Now().UTC()
@@ -65,24 +66,24 @@ func StartArchivingNotifier(db *sql.DB) {
 			next = next.Add(24 * time.Hour)
 		}
 
-		time.Sleep(time.Until(next))
-		RunDailyArchivingJobs(db)
-
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			RunDailyArchivingJobs(db)
+		if !sleepCtx(ctx, time.Until(next)) {
+			return
 		}
-	}()
+		RunDailyArchivingJobs(db)
+		runEvery(ctx, 24*time.Hour, func() { RunDailyArchivingJobs(db) })
+	})
 }
 
 // RunDailyArchivingJobs recalculates absence credit before anything reads it, then archives,
 // warns, and announces absences that start today.
 func RunDailyArchivingJobs(db *sql.DB) {
+	started := time.Now()
+	Logging.Infof(InstanceOf(db), "Daily archiving jobs: started")
 	runAbsenceExpirationRecalculations(db)
 	runAutoArchiving(db)
 	runArchivingNotifications(db)
 	runAbsenceStartedNotifications(db)
+	Logging.Infof(InstanceOf(db), "Daily archiving jobs: finished in %s", time.Since(started).Round(time.Millisecond))
 }
 
 func runAbsenceExpirationRecalculations(db *sql.DB) {
@@ -93,7 +94,7 @@ func runAbsenceExpirationRecalculations(db *sql.DB) {
 		  AND absence_end_date >= NOW() - INTERVAL ? DAY
 	`, absenceRecalculationLookbackDays)
 	if err != nil {
-		log.Printf("Absence expiration recalculations: failed to query: %v", err)
+		Logging.Errorf(InstanceOf(db), "Absence expiration recalculations: failed to query: %v", err)
 		return
 	}
 	defer rows.Close()
@@ -109,6 +110,7 @@ func runAbsenceExpirationRecalculations(db *sql.DB) {
 	for _, userID := range userIDs {
 		RecalculateAbsenceTimerStartForUser(userID, db)
 	}
+	Logging.Infof(InstanceOf(db), "Absence expiration recalculations: %d user(s) recalculated", len(userIDs))
 }
 
 func runAutoArchiving(db *sql.DB) {
@@ -134,7 +136,7 @@ func runAutoArchiving(db *sql.DB) {
 		AND aai.id IS NULL
 	`, Entities.ActiveCharacter, Entities.ActiveUser, autoArchivingDays)
 	if err != nil {
-		log.Printf("Auto archiving: failed to query characters: %v", err)
+		Logging.Errorf(InstanceOf(db), "Auto archiving: failed to query characters: %v", err)
 		return
 	}
 
@@ -154,16 +156,20 @@ func runAutoArchiving(db *sql.DB) {
 	}
 	rows.Close()
 
+	archived := 0
+	defer func() {
+		Logging.Infof(InstanceOf(db), "Auto archiving: archived %d of %d due character(s)", archived, len(chars))
+	}()
 	for _, ch := range chars {
 		tx, err := db.Begin()
 		if err != nil {
-			log.Printf("Auto archiving: failed to begin transaction for character %d: %v", ch.id, err)
+			Logging.Errorf(InstanceOf(db), "Auto archiving: failed to begin transaction for character %d: %v", ch.id, err)
 			continue
 		}
 
 		res, found, err := DeactivateCharacterInTx(tx, db, ch.id)
 		if err != nil {
-			log.Printf("Auto archiving: failed to deactivate character %d: %v", ch.id, err)
+			Logging.Errorf(InstanceOf(db), "Auto archiving: failed to deactivate character %d: %v", ch.id, err)
 			tx.Rollback()
 			continue
 		}
@@ -173,14 +179,15 @@ func runAutoArchiving(db *sql.DB) {
 		}
 
 		if err := tx.Commit(); err != nil {
-			log.Printf("Auto archiving: failed to commit for character %d: %v", ch.id, err)
+			Logging.Errorf(InstanceOf(db), "Auto archiving: failed to commit for character %d: %v", ch.id, err)
 			continue
 		}
 
+		archived++
 		PublishCharacterDeactivatedEvents(db, res)
 
 		lang := GetUserLanguage(ch.userID, db)
-		localizer := NewLocalizer(lang)
+		localizer := NewLocalizer(db, lang)
 		Events.Publish(db, Events.NotificationCreated, Events.NotificationEvent{
 			UserID: ch.userID,
 			Type:   "auto_archiving",
@@ -228,7 +235,7 @@ func runArchivingNotifications(db *sql.DB) {
 			AND au.id IS NULL
 		`, Entities.ActiveCharacter, Entities.ActiveUser, threshold, autoArchivingDays)
 		if err != nil {
-			log.Printf("Archiving notifier (immunity expiry): failed to query for threshold %d: %v", threshold, err)
+			Logging.Errorf(InstanceOf(db), "Archiving notifier (immunity expiry): failed to query for threshold %d: %v", threshold, err)
 			continue
 		}
 
@@ -259,7 +266,7 @@ func runArchivingNotifications(db *sql.DB) {
 			}
 
 			lang := GetUserLanguage(ch.userID, db)
-			localizer := NewLocalizer(lang)
+			localizer := NewLocalizer(db, lang)
 			Events.Publish(db, Events.NotificationCreated, Events.NotificationEvent{
 				UserID: ch.userID,
 				Type:   "auto_archiving",
@@ -278,7 +285,7 @@ func runArchivingNotifications(db *sql.DB) {
 				"INSERT INTO archiving_warning_log (character_id, days_warning, base_date) VALUES (?, ?, ?)",
 				ch.id, threshold, ch.baseDate,
 			); err != nil {
-				log.Printf("Archiving notifier (immunity expiry): failed to log notification for character %d: %v", ch.id, err)
+				Logging.Errorf(InstanceOf(db), "Archiving notifier (immunity expiry): failed to log notification for character %d: %v", ch.id, err)
 			}
 		}
 	}
@@ -305,7 +312,7 @@ func runArchivingNotifications(db *sql.DB) {
 			AND aai.id IS NULL
 		`, autoArchivingDays, Entities.ActiveCharacter, Entities.ActiveUser, autoArchivingDays, threshold)
 		if err != nil {
-			log.Printf("Archiving notifier: failed to query characters for threshold %d: %v", threshold, err)
+			Logging.Errorf(InstanceOf(db), "Archiving notifier: failed to query characters for threshold %d: %v", threshold, err)
 			continue
 		}
 
@@ -336,7 +343,7 @@ func runArchivingNotifications(db *sql.DB) {
 			}
 
 			lang := GetUserLanguage(ch.userID, db)
-			localizer := NewLocalizer(lang)
+			localizer := NewLocalizer(db, lang)
 			Events.Publish(db, Events.NotificationCreated, Events.NotificationEvent{
 				UserID: ch.userID,
 				Type:   "auto_archiving",
@@ -355,7 +362,7 @@ func runArchivingNotifications(db *sql.DB) {
 				"INSERT INTO archiving_warning_log (character_id, days_warning, base_date) VALUES (?, ?, ?)",
 				ch.id, threshold, ch.baseDate,
 			); err != nil {
-				log.Printf("Archiving notifier: failed to log notification for character %d: %v", ch.id, err)
+				Logging.Errorf(InstanceOf(db), "Archiving notifier: failed to log notification for character %d: %v", ch.id, err)
 			}
 		}
 	}

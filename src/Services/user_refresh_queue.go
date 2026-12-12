@@ -1,37 +1,28 @@
 package Services
 
 import (
+	"cuento-backend/src/Logging"
 	"database/sql"
-	"log"
 )
 
-var (
-	userRefreshSender    func(userID int)
-	userConnectedChecker func(userID int) bool
-)
-
-func SetUserRefreshSender(fn func(userID int)) {
-	userRefreshSender = fn
-}
-
-func SetUserConnectedChecker(fn func(userID int) bool) {
-	userConnectedChecker = fn
+func sendUserRefresh(site *Site, userID int) {
+	site.Hub.SendNotification(userID, map[string]interface{}{
+		"type": "user_refresh_required",
+	})
 }
 
 // NotifyUserRefresh sends a user_refresh_required WS message immediately if the user
 // is connected, otherwise persists the request so it is delivered on next connect.
 func NotifyUserRefresh(userID int, db *sql.DB) {
-	if userConnectedChecker != nil && userConnectedChecker(userID) {
-		if userRefreshSender != nil {
-			userRefreshSender(userID)
-		}
+	if site := SiteFor(db); site.Hub.IsUserConnected(userID) {
+		sendUserRefresh(site, userID)
 		return
 	}
 	if _, err := db.Exec(
 		"INSERT INTO pending_user_refresh (user_id) VALUES (?) ON DUPLICATE KEY UPDATE queued_at = CURRENT_TIMESTAMP",
 		userID,
 	); err != nil {
-		log.Printf("user_refresh_queue: failed to queue refresh for user %d: %v", userID, err)
+		Logging.Errorf(InstanceOf(db), "user_refresh_queue: failed to queue refresh for user %d: %v", userID, err)
 	}
 }
 
@@ -50,10 +41,8 @@ func DrainUserRefreshQueue(userID int, db *sql.DB) {
 		return
 	}
 	if _, err := db.Exec("DELETE FROM pending_user_refresh WHERE user_id = ?", userID); err != nil {
-		log.Printf("user_refresh_queue: failed to clear refresh for user %d: %v", userID, err)
+		Logging.Errorf(InstanceOf(db), "user_refresh_queue: failed to clear refresh for user %d: %v", userID, err)
 		return
 	}
-	if userRefreshSender != nil {
-		userRefreshSender(userID)
-	}
+	sendUserRefresh(SiteFor(db), userID)
 }

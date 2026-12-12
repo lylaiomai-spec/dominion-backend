@@ -10,52 +10,52 @@ import (
 type EventType string
 
 const (
-	TopicCreated           EventType = "TopicCreated"
-	PostCreated            EventType = "PostCreated"
-	NotificationCreated    EventType = "NotificationCreated"
-	UserReadingTopic       EventType = "UserReadingTopic"
-	CharacterCreated       EventType = "CharacterCreated"
-	EpisodeCreated         EventType = "EpisodeCreated"
-	CharacterAccepted      EventType = "CharacterAccepted"
-	UserRegistered         EventType = "UserRegistered"
-	UserActivityChanged    EventType = "UserActivityChanged"
-	DirectMessageCreated   EventType = "DirectMessageCreated"
-	WantedCharacterCreated EventType = "WantedCharacterCreated"
-	StaticFileUploaded     EventType = "StaticFileUploaded"
-	ReactionCreated        EventType = "ReactionCreated"
-	TopicsMoved            EventType = "TopicsMoved"
-	TopicsDeleted          EventType = "TopicsDeleted"
-	EpisodeTopicsDeleted   EventType = "EpisodeTopicsDeleted"
-	CharacterActivated     EventType = "CharacterActivated"
-	CharacterDeactivated   EventType = "CharacterDeactivated"
-	CharacterStatusChanged EventType = "CharacterStatusChanged"
-	UserWiped              EventType = "UserWiped"
-	CharacterUpdated       EventType = "CharacterUpdated"
-	PostProfileChanged     EventType = "PostProfileChanged"
-	EpisodeUpdated         EventType = "EpisodeUpdated"
-	WantedCharacterUpdated EventType = "WantedCharacterUpdated"
-	SubforumUpdated        EventType = "SubforumUpdated"
-	PostCountUpdated       EventType = "PostCountUpdated"
-	TopicFull              EventType = "TopicFull"
-	TopicStatusChanged     EventType = "TopicStatusChanged"
-	PostsMoved             EventType = "PostsMoved"
-	GeneralPostsDeleted    EventType = "GeneralPostsDeleted"
-	UserAbsenceStarted     EventType = "UserAbsenceStarted"
-	ArcCreated             EventType = "ArcCreated"
-	ArcGMsUpdated          EventType = "ArcGMsUpdated"
-	NpcUsed                EventType = "NpcUsed"
+	TopicCreated                 EventType = "TopicCreated"
+	PostCreated                  EventType = "PostCreated"
+	NotificationCreated          EventType = "NotificationCreated"
+	UserReadingTopic             EventType = "UserReadingTopic"
+	CharacterCreated             EventType = "CharacterCreated"
+	EpisodeCreated               EventType = "EpisodeCreated"
+	CharacterAccepted            EventType = "CharacterAccepted"
+	UserRegistered               EventType = "UserRegistered"
+	UserActivityChanged          EventType = "UserActivityChanged"
+	DirectMessageCreated         EventType = "DirectMessageCreated"
+	WantedCharacterCreated       EventType = "WantedCharacterCreated"
+	StaticFileUploaded           EventType = "StaticFileUploaded"
+	ReactionCreated              EventType = "ReactionCreated"
+	ReactionDeleted              EventType = "ReactionDeleted"
+	TopicsMoved                  EventType = "TopicsMoved"
+	TopicsDeleted                EventType = "TopicsDeleted"
+	EpisodeTopicsDeleted         EventType = "EpisodeTopicsDeleted"
+	CharacterActivated           EventType = "CharacterActivated"
+	CharacterDeactivated         EventType = "CharacterDeactivated"
+	CharacterStatusChanged       EventType = "CharacterStatusChanged"
+	EpisodeStatusChanged         EventType = "EpisodeStatusChanged"
+	WantedCharacterStatusChanged EventType = "WantedCharacterStatusChanged"
+	UserWiped                    EventType = "UserWiped"
+	CharacterUpdated             EventType = "CharacterUpdated"
+	PostProfileChanged           EventType = "PostProfileChanged"
+	EpisodeUpdated               EventType = "EpisodeUpdated"
+	WantedCharacterUpdated       EventType = "WantedCharacterUpdated"
+	SubforumUpdated              EventType = "SubforumUpdated"
+	PostCountUpdated             EventType = "PostCountUpdated"
+	TopicFull                    EventType = "TopicFull"
+	TopicStatusChanged           EventType = "TopicStatusChanged"
+	PostsMoved                   EventType = "PostsMoved"
+	GeneralPostsDeleted          EventType = "GeneralPostsDeleted"
+	UserAbsenceStarted           EventType = "UserAbsenceStarted"
+	ArcCreated                   EventType = "ArcCreated"
+	ArcGMsUpdated                EventType = "ArcGMsUpdated"
+	NpcUsed                      EventType = "NpcUsed"
 )
 
 type EventData interface{}
 
+// TopicCreatedEvent counts the topic only: its opening post is announced separately as PostCreated.
 type TopicCreatedEvent struct {
 	Type       string `json:"type"`
 	TopicID    int64
 	SubforumID int
-	Title      string
-	PostID     int64
-	UserID     int
-	Username   string
 }
 
 type PostCreatedEvent struct {
@@ -154,6 +154,22 @@ type CharacterStatusChangedEvent struct {
 	UserID      int
 	OldStatus   Entities.CharacterStatus
 	NewStatus   Entities.CharacterStatus
+}
+
+type EpisodeStatusChangedEvent struct {
+	EpisodeID  int
+	TopicID    int64
+	SubforumID int
+	OldStatus  Entities.EpisodeStatus
+	NewStatus  Entities.EpisodeStatus
+}
+
+type WantedCharacterStatusChangedEvent struct {
+	WantedCharacterID int
+	TopicID           int64
+	SubforumID        int
+	OldStatus         Entities.WantedCharacterStatus
+	NewStatus         Entities.WantedCharacterStatus
 }
 
 type TopicsMovedEvent struct {
@@ -260,6 +276,13 @@ type ReactionCreatedEvent struct {
 	Url          string `json:"url"`
 	UserID       int    `json:"user_id"`
 	UserName     string `json:"user_name"`
+}
+
+type ReactionDeletedEvent struct {
+	TopicID    int64 `json:"topic_id"`
+	PostID     int   `json:"post_id"`
+	ReactionID int   `json:"reaction_id"`
+	UserID     int   `json:"user_id"`
 }
 
 type NpcUsedEvent struct {

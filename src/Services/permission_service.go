@@ -28,7 +28,17 @@ var FrontendPermissions = map[string]string{
 }
 
 var BackendPermissions = map[string]string{
-	"edit_others_maps": "permission.edit_others_maps",
+	"edit_others_maps":               "permission.edit_others_maps",
+	"edit_others_character_profiles": "permission.edit_others_character_profiles",
+	"edit_others_user_data":          "permission.edit_others_user_data",
+	"edit_others_masks":              "permission.edit_others_masks",
+	"create_chronology":              "permission.create_chronology",
+	"edit_own_chronology":            "permission.edit_own_chronology",
+	"edit_others_chronology":         "permission.edit_others_chronology",
+	"create_playlist":                "permission.create_playlist",
+	"edit_own_playlist":              "permission.edit_own_playlist",
+	"edit_others_playlist":           "permission.edit_others_playlist",
+	"see_associations":               "permission.see_associations",
 }
 
 var SubforumPermissions = map[string]string{
@@ -100,7 +110,7 @@ func GetEndpointPermissionMatrix(db *sql.DB, lang string) (PermissionMatrixObjec
 	permissionsMap := make(map[string]string)
 	permissionOrder := make([]string, len(Router.ProtectedRoutes))
 
-	localizer := NewLocalizer(lang)
+	localizer := NewLocalizer(db, lang)
 	for i, route := range Router.ProtectedRoutes {
 		permission := route.Path
 		permissionOrder[i] = permission
@@ -164,7 +174,7 @@ func GetFrontendPermissionMatrix(db *sql.DB, lang string) (PermissionMatrixObjec
 	permissionsMap := make(map[string]string)
 	permissionOrder := make([]string, 0, len(FrontendPermissions))
 
-	localizer := NewLocalizer(lang)
+	localizer := NewLocalizer(db, lang)
 	for permKey, permDef := range FrontendPermissions {
 		permissionOrder = append(permissionOrder, permKey)
 		permissionsMap[permKey] = T(localizer, permDef)
@@ -227,7 +237,7 @@ func GetBackendPermissionMatrix(db *sql.DB, lang string) (PermissionMatrixObject
 	permissionsMap := make(map[string]string)
 	permissionOrder := make([]string, 0, len(BackendPermissions))
 
-	localizer := NewLocalizer(lang)
+	localizer := NewLocalizer(db, lang)
 	for permKey, permDef := range BackendPermissions {
 		permissionOrder = append(permissionOrder, permKey)
 		permissionsMap[permKey] = T(localizer, permDef)
@@ -247,6 +257,33 @@ func GetBackendPermissionMatrix(db *sql.DB, lang string) (PermissionMatrixObject
 		Matrix:          permissionMatrix,
 		PermissionOrder: permissionOrder,
 	}, nil
+}
+
+// GetUserRoleNames returns the names of userID's roles, ordered by role id.
+func GetUserRoleNames(db *sql.DB, userID int) ([]string, error) {
+	rows, err := db.Query(`
+		SELECT r.name
+		FROM user_role ur
+		JOIN roles r ON r.id = ur.role_id
+		WHERE ur.user_id = ?
+		ORDER BY r.id`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("loading roles of user %d: %w", userID, err)
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name sql.NullString
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scanning roles of user %d: %w", userID, err)
+		}
+		names = append(names, name.String)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading roles of user %d: %w", userID, err)
+	}
+	return names, nil
 }
 
 // GetRoleFrontendPermissions returns the list of frontend permission keys granted to a given role.
@@ -336,7 +373,7 @@ func GetSubforumPermissionMatrix(db *sql.DB, lang string) (PermissionMatrixObjec
 	allPossiblePerms := make(map[string]string)
 	permissionOrder := make([]string, 0)
 
-	localizer := NewLocalizer(lang)
+	localizer := NewLocalizer(db, lang)
 	for _, sub := range subforums {
 		for permKey, permDef := range SubforumPermissions {
 			permissionString := fmt.Sprintf("%s:%d", permKey, sub.ID)
@@ -435,15 +472,15 @@ func UpdatePermissionMatrix(permissions []string, db *sql.DB) error {
 // privateSubforumGrantedPerms are the permissions automatically granted to users
 // listed in private_subforum_users (standard member access, no moderation).
 var privateSubforumGrantedPerms = map[string]bool{
-	"subforum_read":                          true,
-	"subforum_post":                          true,
+	"subforum_read":                 true,
+	"subforum_post":                 true,
 	"subforum_create_general_topic": true,
 	"subforum_create_episode_topic": true,
 	"subforum_create_lore_topic":    true,
-	"subforum_edit_own_post":                 true,
-	"subforum_edit_own_topic":                true,
-	"subforum_delete_own_post":               true,
-	"subforum_delete_topic":                  true,
+	"subforum_edit_own_post":        true,
+	"subforum_edit_own_topic":       true,
+	"subforum_delete_own_post":      true,
+	"subforum_delete_topic":         true,
 }
 
 func HasPermission(userID int, permission string, db *sql.DB) (bool, error) {
@@ -459,7 +496,9 @@ func HasPermission(userID int, permission string, db *sql.DB) (bool, error) {
 					return false, nil
 				}
 				var inList int
-				db.QueryRow("SELECT COUNT(*) FROM private_subforum_users WHERE subforum_id = ? AND user_id = ?", subforumID, userID).Scan(&inList)
+				if err := db.QueryRow("SELECT COUNT(*) FROM private_subforum_users WHERE subforum_id = ? AND user_id = ?", subforumID, userID).Scan(&inList); err != nil {
+					LogDBError(db, "querying private_subforum_users", err)
+				}
 				if inList == 0 {
 					return false, nil
 				}
@@ -639,7 +678,9 @@ func ApplyPrivateSubforumPermissions(permissions *Entities.SubforumPermissions, 
 		return
 	}
 	var inList int
-	db.QueryRow("SELECT COUNT(*) FROM private_subforum_users WHERE subforum_id = ? AND user_id = ?", subforumID, userID).Scan(&inList)
+	if err := db.QueryRow("SELECT COUNT(*) FROM private_subforum_users WHERE subforum_id = ? AND user_id = ?", subforumID, userID).Scan(&inList); err != nil {
+		LogDBError(db, "querying private_subforum_users", err)
+	}
 	if inList == 0 {
 		return
 	}
@@ -740,4 +781,17 @@ func GetSubforumPermissions(userID int, subforumID int, db *sql.DB) (*Entities.S
 	}
 
 	return permissions, nil
+}
+
+// CanEditMask reports whether viewerID may edit a mask owned by ownerID: the owner, or a
+// holder of edit_others_masks.
+func CanEditMask(viewerID, ownerID int, db *sql.DB) bool {
+	if viewerID == 0 {
+		return false
+	}
+	if viewerID == ownerID {
+		return true
+	}
+	ok, err := HasPermission(viewerID, "edit_others_masks", db)
+	return err == nil && ok
 }

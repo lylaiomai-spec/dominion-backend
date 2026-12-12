@@ -1,6 +1,7 @@
 package Controllers
 
 import (
+	"context"
 	"cuento-backend/src/Entities"
 	"cuento-backend/src/MCP"
 	"cuento-backend/src/Middlewares"
@@ -14,7 +15,7 @@ import (
 func GetGlobalSettings(c *gin.Context, db *sql.DB) {
 	rows, err := db.Query("SELECT setting_name, setting_value, needs_superuser FROM global_settings")
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get settings: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get settings: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -27,7 +28,7 @@ func GetGlobalSettings(c *gin.Context, db *sql.DB) {
 		var value sql.NullString
 		var needsSuperuser bool
 		if err := rows.Scan(&s.SettingName, &value, &needsSuperuser); err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to scan setting: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to scan setting: "+err.Error())
 			c.Abort()
 			return
 		}
@@ -48,7 +49,7 @@ func GetGlobalSettings(c *gin.Context, db *sql.DB) {
 func UpdateGlobalSettings(c *gin.Context, db *sql.DB) {
 	var req []Entities.Setting
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -73,7 +74,7 @@ func UpdateGlobalSettings(c *gin.Context, db *sql.DB) {
 			names...,
 		).Scan(&restricted)
 		if err == nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "You do not have permission to change setting: " + restricted})
+			Middlewares.Fail(c, http.StatusForbidden, "You do not have permission to change setting: "+restricted)
 			c.Abort()
 			return
 		}
@@ -81,7 +82,7 @@ func UpdateGlobalSettings(c *gin.Context, db *sql.DB) {
 
 	tx, err := db.Begin()
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to start transaction"})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to start transaction")
 		c.Abort()
 		return
 	}
@@ -90,14 +91,14 @@ func UpdateGlobalSettings(c *gin.Context, db *sql.DB) {
 	for _, s := range req {
 		_, err := tx.Exec("UPDATE global_settings SET setting_value = ? WHERE setting_name = ?", s.SettingValue, s.SettingName)
 		if err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to update setting: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to update setting: "+err.Error())
 			c.Abort()
 			return
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to commit transaction"})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to commit transaction")
 		c.Abort()
 		return
 	}
@@ -114,6 +115,21 @@ func UpdateGlobalSettings(c *gin.Context, db *sql.DB) {
 			break
 		}
 	}
+	if changesEmbeddings(req) {
+		site := Services.SiteFor(db)
+		site.Go(func(context.Context) { Services.InitSiteVectorSearch(site) })
+	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Settings updated"})
+}
+
+// changesEmbeddings reports whether the request changes a setting that picks the embedding
+// provider of vector search.
+func changesEmbeddings(req []Entities.Setting) bool {
+	for _, s := range req {
+		if s.SettingName == "ai_api_key" || s.SettingName == "ai_name" {
+			return true
+		}
+	}
+	return false
 }

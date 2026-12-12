@@ -9,15 +9,18 @@ import (
 	"strconv"
 	"strings"
 
+	"cuento-backend/src/Logging"
 	"github.com/expectedsh/go-sonic/sonic"
 )
 
 func updateSonicCursor(bucket string, id int64, db *sql.DB) {
-	_, _ = db.Exec(
+	if _, err := db.Exec(
 		`INSERT INTO sonic_ingest_cursor (bucket, last_id, date_ingested) VALUES (?, ?, NOW())
 		 ON DUPLICATE KEY UPDATE last_id = GREATEST(last_id, VALUES(last_id)), date_ingested = VALUES(date_ingested)`,
 		bucket, id,
-	)
+	); err != nil {
+		Services.LogDBError(db, "inserting into sonic_ingest_cursor", err)
+	}
 }
 
 func RegisterSonicEventHandlers() {
@@ -48,8 +51,8 @@ func RegisterSonicEventHandlers() {
 		}
 
 		objectID := strconv.Itoa(event.Post.Id)
-		if err := Services.SonicPush(Services.SonicCollection, bucket, objectID, event.Post.Content, sonic.LangAutoDetect); err != nil {
-			fmt.Printf("Error pushing post %s to Sonic: %v\n", objectID, err)
+		if err := Services.SonicPush(Services.SiteFor(db).SonicCollection, bucket, objectID, event.Post.Content, sonic.LangAutoDetect); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error pushing post %s to Sonic: %v", objectID, err)
 		} else {
 			updateSonicCursor(bucket, int64(event.Post.Id), db)
 		}
@@ -64,7 +67,7 @@ func RegisterSonicEventHandlers() {
 			return
 		}
 		if err := Services.SonicPushFlattenedEntity(Services.SonicBucketCharacters, "character", int64(event.CharacterID), db); err != nil {
-			fmt.Printf("Error pushing character %d to Sonic: %v\n", event.CharacterID, err)
+			Logging.Errorf(Services.InstanceOf(db), "Error pushing character %d to Sonic: %v", event.CharacterID, err)
 		} else {
 			updateSonicCursor(Services.SonicBucketCharacters, int64(event.CharacterID), db)
 		}
@@ -75,8 +78,8 @@ func RegisterSonicEventHandlers() {
 		if !ok || !Services.SonicAvailable() {
 			return
 		}
-		if err := Services.SonicDelete(Services.SonicCollection, Services.SonicBucketCharacters, strconv.Itoa(event.CharacterID)); err != nil {
-			fmt.Printf("Error removing character %d from Sonic: %v\n", event.CharacterID, err)
+		if err := Services.SonicDelete(Services.SiteFor(db).SonicCollection, Services.SonicBucketCharacters, strconv.Itoa(event.CharacterID)); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error removing character %d from Sonic: %v", event.CharacterID, err)
 		}
 	})
 
@@ -89,7 +92,7 @@ func RegisterSonicEventHandlers() {
 			return
 		}
 		if err := Services.SonicPushFlattenedEntity(Services.SonicBucketEpisodes, "episode", event.EpisodeID, db); err != nil {
-			fmt.Printf("Error pushing episode %d to Sonic: %v\n", event.EpisodeID, err)
+			Logging.Errorf(Services.InstanceOf(db), "Error pushing episode %d to Sonic: %v", event.EpisodeID, err)
 		} else {
 			updateSonicCursor(Services.SonicBucketEpisodes, event.EpisodeID, db)
 		}
@@ -104,7 +107,7 @@ func RegisterSonicEventHandlers() {
 			return
 		}
 		if err := Services.SonicPushFlattenedEntity(Services.SonicBucketWantedPosts, "wanted_character", event.WantedCharacterID, db); err != nil {
-			fmt.Printf("Error pushing wanted character %d to Sonic: %v\n", event.WantedCharacterID, err)
+			Logging.Errorf(Services.InstanceOf(db), "Error pushing wanted character %d to Sonic: %v", event.WantedCharacterID, err)
 		} else {
 			updateSonicCursor(Services.SonicBucketWantedPosts, event.WantedCharacterID, db)
 		}
@@ -137,8 +140,8 @@ func RegisterSonicEventHandlers() {
 			return
 		}
 
-		if err := Services.SonicDelete(Services.SonicCollection, bucket, strconv.Itoa(event.Post.Id)); err != nil {
-			fmt.Printf("Error deleting post %d from Sonic: %v\n", event.Post.Id, err)
+		if err := Services.SonicDelete(Services.SiteFor(db).SonicCollection, bucket, strconv.Itoa(event.Post.Id)); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error deleting post %d from Sonic: %v", event.Post.Id, err)
 		}
 	})
 
@@ -192,8 +195,8 @@ func RegisterSonicEventHandlers() {
 			}
 		}
 		for bucket, ids := range postIDs {
-			if err := Services.SonicDeleteBatch(Services.SonicCollection, bucket, ids); err != nil {
-				fmt.Printf("Error deleting posts from Sonic bucket %s on topic delete: %v\n", bucket, err)
+			if err := Services.SonicDeleteBatch(Services.SiteFor(db).SonicCollection, bucket, ids); err != nil {
+				Logging.Errorf(Services.InstanceOf(db), "Error deleting posts from Sonic bucket %s on topic delete: %v", bucket, err)
 			}
 		}
 
@@ -207,7 +210,7 @@ func RegisterSonicEventHandlers() {
 			for charRows.Next() {
 				var charID int64
 				if charRows.Scan(&charID) == nil {
-					_ = Services.SonicDelete(Services.SonicCollection, Services.SonicBucketCharacters, strconv.FormatInt(charID, 10))
+					_ = Services.SonicDelete(Services.SiteFor(db).SonicCollection, Services.SonicBucketCharacters, strconv.FormatInt(charID, 10))
 				}
 			}
 		}
@@ -222,7 +225,7 @@ func RegisterSonicEventHandlers() {
 			for wantedRows.Next() {
 				var wcID int64
 				if wantedRows.Scan(&wcID) == nil {
-					_ = Services.SonicDelete(Services.SonicCollection, Services.SonicBucketWantedPosts, strconv.FormatInt(wcID, 10))
+					_ = Services.SonicDelete(Services.SiteFor(db).SonicCollection, Services.SonicBucketWantedPosts, strconv.FormatInt(wcID, 10))
 				}
 			}
 		}
@@ -242,8 +245,8 @@ func RegisterSonicEventHandlers() {
 		for i, id := range event.PostIDs {
 			ids[i] = strconv.Itoa(id)
 		}
-		if err := Services.SonicDeleteBatch(Services.SonicCollection, Services.SonicBucketGeneralPosts, ids); err != nil {
-			fmt.Printf("Error deleting general posts from Sonic: %v\n", err)
+		if err := Services.SonicDeleteBatch(Services.SiteFor(db).SonicCollection, Services.SonicBucketGeneralPosts, ids); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error deleting general posts from Sonic: %v", err)
 		}
 	})
 
@@ -258,8 +261,8 @@ func RegisterSonicEventHandlers() {
 		}
 
 		for _, id := range event.EpisodeIDs {
-			if err := Services.SonicDelete(Services.SonicCollection, Services.SonicBucketEpisodes, strconv.Itoa(id)); err != nil {
-				fmt.Printf("Error deleting episode %d from Sonic: %v\n", id, err)
+			if err := Services.SonicDelete(Services.SiteFor(db).SonicCollection, Services.SonicBucketEpisodes, strconv.Itoa(id)); err != nil {
+				Logging.Errorf(Services.InstanceOf(db), "Error deleting episode %d from Sonic: %v", id, err)
 			}
 		}
 	})

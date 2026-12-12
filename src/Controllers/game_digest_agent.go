@@ -1,7 +1,7 @@
 package Controllers
 
 import (
-	"cuento-backend/src/MCP"
+	"cuento-backend/src/Services"
 	"database/sql"
 	"encoding/json"
 )
@@ -22,12 +22,14 @@ func GameDigest(implementationID int, db *sql.DB) (interface{}, error) {
 	taskID, _ := res.LastInsertId()
 
 	var position int
-	_ = db.QueryRow(
+	if err := db.QueryRow(
 		`SELECT COUNT(*) FROM ai_task_queue WHERE status IN ('pending', 'processing') AND id < ?`,
 		taskID,
-	).Scan(&position)
+	).Scan(&position); err != nil {
+		Services.LogDBError(db, "querying ai_task_queue", err)
+	}
 
-	MCP.NotifyWorker()
+	Services.SiteFor(db).WakeAIQueue()
 
 	return map[string]interface{}{
 		"task_id":        taskID,

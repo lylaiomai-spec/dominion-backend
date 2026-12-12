@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"cuento-backend/src/Logging"
 	"github.com/gin-gonic/gin"
 )
 
@@ -107,15 +108,16 @@ func GetTopicsBySubforum(c *gin.Context, db *sql.DB) {
 		return
 	}
 
-
 	// If the user has opted out of tracking new posts for this subforum, suppress the not_viewed marker.
 	notViewedUserID := userID
 	if userID != 0 {
 		var hideIndex bool
-		_ = db.QueryRow(
+		if err := db.QueryRow(
 			"SELECT hide_new_posts_index FROM user_subforum_settings WHERE user_id = ? AND subforum_id = ?",
 			userID, subforum,
-		).Scan(&hideIndex)
+		).Scan(&hideIndex); err != nil {
+			Services.LogDBError(db, "querying user_subforum_settings", err)
+		}
 		if hideIndex {
 			notViewedUserID = 0
 		}
@@ -203,17 +205,6 @@ func CreateTopic(c *gin.Context, db *sql.DB) {
 		return
 	}
 
-	var username string
-	err := db.QueryRow("SELECT username FROM users WHERE id = ?", userID).Scan(&username)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get user details: " + err.Error()})
-		return
-	}
-
-	var authorUsername string
-	// Fetch username for notification purposes
-	_ = db.QueryRow("SELECT username FROM users WHERE id = ?", userID).Scan(&authorUsername)
-
 	tx, err := db.Begin()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start transaction"})
@@ -222,7 +213,7 @@ func CreateTopic(c *gin.Context, db *sql.DB) {
 	defer tx.Rollback()
 
 	// Insert Topic
-	res, err := tx.Exec("INSERT INTO topics (subforum_id, name, author_user_id, date_created, date_last_post, status, type, post_number, last_post_author_user_id, is_sticky_first_post) VALUES (?, ?, ?, NOW(), NOW(), 0, 0, 1, ?, ?)",
+	res, err := tx.Exec("INSERT INTO topics (subforum_id, name, author_user_id, date_created, date_last_post, status, type, post_number, last_post_author_user_id, is_sticky_first_post) VALUES (?, ?, ?, NOW(), NOW(), 0, 0, 0, ?, ?)",
 		req.SubforumId, req.Title, userID, userID, req.IsStickyFirstPost)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to insert topic: " + err.Error()})
@@ -252,21 +243,40 @@ func CreateTopic(c *gin.Context, db *sql.DB) {
 		return
 	}
 
-	// Mark the new topic as read for its author
-	_ = Services.ActivityStorage.UpdateTopicView(db, userID, topicID, &postID)
+	var characterProfileID *int
+	if req.UseCharacterProfile {
+		characterProfileID = req.CharacterProfileID
+	}
+	notifyMentionedUsers(db, userID, characterProfileID, int(postID), int(topicID), req.Content)
 
-	// Publish event to update stats asynchronously
+	// Mark the new topic as read for its author
+	_ = Services.SiteFor(db).Activity.UpdateTopicView(db, userID, topicID, &postID)
+
+	// The topic counts itself; the opening post is counted like any other post (post_number starts at 0).
 	Events.Publish(db, Events.TopicCreated, Events.TopicCreatedEvent{
 		Type:       "topic_created",
 		TopicID:    topicID,
 		SubforumID: req.SubforumId,
-		Title:      req.Title,
-		PostID:     postID,
-		UserID:     userID,
-		Username:   username,
 	})
+	publishPostCreated(c, db, int(postID), topicID, req.SubforumId)
 
 	c.JSON(http.StatusCreated, gin.H{"message": "Topic created successfully", "topic_id": topicID})
+}
+
+// publishPostCreated loads a just-saved post and publishes PostCreated, which updates the post
+// counts, the author's post count and rewards, search indexes and open topic pages.
+func publishPostCreated(c *gin.Context, db *sql.DB, postID int, topicID int64, subforumID int) {
+	post, err := Services.GetPostById(postID, db, Services.IsFeatureEnabled("currency", c))
+	if err != nil {
+		Logging.Errorf(Services.InstanceOf(db), "Error loading post %d for PostCreated: %v", postID, err)
+		return
+	}
+	Events.Publish(db, Events.PostCreated, Events.PostCreatedEvent{
+		Type:       "post_created",
+		TopicID:    topicID,
+		SubforumID: subforumID,
+		Post:       *post,
+	})
 }
 
 func GetPostsByTopic(c *gin.Context, db *sql.DB) {
@@ -276,7 +286,7 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 
 	topicID, err := strconv.Atoi(topicIDStr)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid topic ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid topic ID")
 		c.Abort()
 		return
 	}
@@ -287,15 +297,15 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 	var subforumIDCheck int
 	if err := db.QueryRow("SELECT subforum_id FROM topics WHERE id = ? AND status != ?", topicID, Entities.DeletedTopic).Scan(&subforumIDCheck); err != nil {
 		if err == sql.ErrNoRows {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Topic not found"})
+			Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
 		} else {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get topic: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get topic: "+err.Error())
 		}
 		c.Abort()
 		return
 	}
 	if hasPerm, err := Services.HasPermission(currentUserID, fmt.Sprintf("subforum_read:%d", subforumIDCheck), db); err != nil || !hasPerm {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Topic not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
 		c.Abort()
 		return
 	}
@@ -328,14 +338,14 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 	var configJSON string
 	err = db.QueryRow("SELECT config FROM custom_field_config WHERE entity_type = 'character_profile'").Scan(&configJSON)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get character profile config: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get character profile config: "+err.Error())
 		c.Abort()
 		return
 	}
 
 	var customConfig []Entities.CustomFieldConfig
 	if err := json.Unmarshal([]byte(configJSON), &customConfig); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to parse character profile config: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to parse character profile config: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -360,7 +370,9 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 
 	// 2. Check if this topic pins the first post on every page
 	var isStickyFirstPost bool
-	_ = db.QueryRow("SELECT COALESCE(is_sticky_first_post, false) FROM topics WHERE id = ?", topicID).Scan(&isStickyFirstPost)
+	if err := db.QueryRow("SELECT COALESCE(is_sticky_first_post, false) FROM topics WHERE id = ?", topicID).Scan(&isStickyFirstPost); err != nil {
+		Services.LogDBError(db, "querying topics", err)
+	}
 
 	// 3. Construct the main query
 	baseQuery := fmt.Sprintf(`
@@ -371,7 +383,8 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 			u.signature as user_signature,
 			t.subforum_id, t.type as topic_type,
 			ec.custom_avatar as episode_custom_avatar,
-			p.is_gm_post
+			p.is_gm_post,
+			%s as is_opening_post
 			%s
 		FROM posts p
 		JOIN topics t ON p.topic_id = t.id
@@ -383,7 +396,7 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 		LEFT JOIN episode_character ec ON ec.episode_id = eb.id AND ec.character_id = cb.id
 		%s
 		WHERE p.topic_id = ? AND (p.is_deleted IS NULL OR p.is_deleted <> 1)
-	`, colsSelect, currencyJoin)
+	`, Services.OpeningPostSQL, colsSelect, currencyJoin)
 
 	var query string
 	var queryArgs []interface{}
@@ -400,7 +413,7 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 
 	rows, err := db.Query(query, queryArgs...)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get posts: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get posts: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -433,7 +446,7 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 			}
 		}
 		if err := rows.Scan(values...); err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to scan post data: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to scan post data: "+err.Error())
 			c.Abort()
 			return
 		}
@@ -490,21 +503,7 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 		}
 		post.CanEdit = &canEdit
 
-		// Check CanDelete
-		canDelete := false
-		if currentUserID != 0 {
-			if currentUserID == post.AuthorUserId {
-				permission := fmt.Sprintf("subforum_delete_own_post:%d", subforumID)
-				if hasPerm, err := Services.HasPermission(currentUserID, permission, db); err == nil && hasPerm {
-					canDelete = true
-				}
-			} else {
-				permission := fmt.Sprintf("subforum_delete_others_post:%d", subforumID)
-				if hasPerm, err := Services.HasPermission(currentUserID, permission, db); err == nil && hasPerm {
-					canDelete = true
-				}
-			}
-		}
+		canDelete := Services.CanDeletePost(currentUserID, post.AuthorUserId, subforumID, rowMap["is_opening_post"] == "1", db)
 		post.CanDelete = &canDelete
 
 		if post.UseCharacterProfile {
@@ -543,20 +542,7 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 			}
 
 			// Populate custom fields
-			customFields := make(map[string]Entities.CustomFieldValue)
-			for _, field := range customConfig {
-				if val, ok := rowMap[field.MachineFieldName]; ok {
-					cfValue := Entities.CustomFieldValue{Content: val}
-					if field.FieldType == "text" {
-						if s, ok := val.(string); ok {
-							cfValue.ContentHtml = Services.ParseBBCode(s)
-						}
-					} else if field.FieldType == "select" && field.Options != nil {
-						cfValue.Content = Services.ResolveSelectField(val, field.Options)
-					}
-					customFields[field.MachineFieldName] = cfValue
-				}
-			}
+			customFields := Services.RenderProfileFields(customConfig, rowMap)
 			charProfile.CustomFields.CustomFields = customFields
 			charProfile.CustomFields.FieldConfig = customConfig // Add this line
 			charProfile.Factions = []Entities.Faction{}
@@ -694,7 +680,7 @@ func GetPostsByTopic(c *gin.Context, db *sql.DB) {
 func GetTopic(c *gin.Context, db *sql.DB) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid ID")
 		c.Abort()
 		return
 	}
@@ -718,9 +704,9 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Topic not found"})
+			Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
 		} else {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get topic: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get topic: "+err.Error())
 		}
 		c.Abort()
 		return
@@ -730,7 +716,7 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 	currentUserID := Services.GetUserIdFromContext(c)
 
 	if hasPerm, err := Services.HasPermission(currentUserID, fmt.Sprintf("subforum_read:%d", topic.SubforumId), db); err != nil || !hasPerm {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Topic not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
 		c.Abort()
 		return
 	}
@@ -739,7 +725,7 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 	// Get all permissions for this user in this subforum context
 	userPerms, err := Services.GetSubforumPermissions(currentUserID, topic.SubforumId, db)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get subforum permissions: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get subforum permissions: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -759,9 +745,14 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 
 	topic.CanEdit = &canEdit
 
+	canDelete := Services.CanDeleteTopic(currentUserID, topic.AuthorUserId, topic.SubforumId, db)
+	topic.CanDelete = &canDelete
+
 	if currentUserID != 0 {
 		var subCount int
-		db.QueryRow("SELECT COUNT(*) FROM user_topic_subscription WHERE user_id = ? AND topic_id = ?", currentUserID, topic.Id).Scan(&subCount)
+		if err := db.QueryRow("SELECT COUNT(*) FROM user_topic_subscription WHERE user_id = ? AND topic_id = ?", currentUserID, topic.Id).Scan(&subCount); err != nil {
+			Services.LogDBError(db, "querying user_topic_subscription", err)
+		}
 		topic.IsSubscribed = subCount > 0
 	}
 
@@ -770,7 +761,7 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 		err := db.QueryRow("SELECT id FROM episode_base WHERE topic_id = ?", topic.Id).Scan(&episodeID)
 		if err != nil {
 			if err != sql.ErrNoRows {
-				_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get episode ID for topic: " + err.Error()})
+				Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get episode ID for topic: "+err.Error())
 				c.Abort()
 			}
 			c.JSON(http.StatusOK, topic)
@@ -779,7 +770,7 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 
 		entity, err := Services.GetEntity(int64(episodeID), "episode", db)
 		if err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get episode entity: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get episode entity: "+err.Error())
 			c.Abort()
 			return
 		}
@@ -834,7 +825,9 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 			// Check warnings consent for current user
 			if currentUserID != 0 {
 				var hasConsent bool
-				_ = db.QueryRow("SELECT EXISTS(SELECT 1 FROM user_episode_warnings_consent WHERE episode_id = ? AND user_id = ?)", episode.Id, currentUserID).Scan(&hasConsent)
+				if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM user_episode_warnings_consent WHERE episode_id = ? AND user_id = ?)", episode.Id, currentUserID).Scan(&hasConsent); err != nil {
+					Services.LogDBError(db, "querying user_episode_warnings_consent", err)
+				}
 				episode.WarningsConsent = hasConsent
 			}
 
@@ -849,7 +842,9 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 				episode.Arc = &Entities.EpisodeArc{ID: arcID, Title: arcTitle}
 				if currentUserID != 0 {
 					var gmCount int
-					db.QueryRow("SELECT COUNT(*) FROM arc_game_masters WHERE arc_id = ? AND user_id = ?", arcID, currentUserID).Scan(&gmCount)
+					if err := db.QueryRow("SELECT COUNT(*) FROM arc_game_masters WHERE arc_id = ? AND user_id = ?", arcID, currentUserID).Scan(&gmCount); err != nil {
+						Services.LogDBError(db, "querying arc_game_masters", err)
+					}
 					episode.IsGM = gmCount > 0
 				}
 			}
@@ -864,13 +859,13 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 		if err != nil {
 			if err != sql.ErrNoRows {
 				// This is not an error, it just means the topic is not linked to a character sheet yet
-				// _ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get character sheet ID for topic: " + err.Error()})
+				// Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get character sheet ID for topic: " + err.Error())
 				// c.Abort()
 			}
 		} else {
 			entity, err := Services.GetEntity(int64(characterID), "character", db)
 			if err != nil {
-				_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get character entity: " + err.Error()})
+				Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get character entity: "+err.Error())
 				c.Abort()
 				return
 			}
@@ -905,7 +900,7 @@ func GetTopic(c *gin.Context, db *sql.DB) {
 		if err == nil {
 			entity, err := Services.GetEntity(int64(wantedCharacterID), "wanted_character", db)
 			if err != nil {
-				_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get wanted character entity: " + err.Error()})
+				Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get wanted character entity: "+err.Error())
 				c.Abort()
 				return
 			}
@@ -939,6 +934,13 @@ func CreatePost(c *gin.Context, db *sql.DB) {
 	var req CreatePostRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body: " + err.Error()})
+		return
+	}
+	if req.FromDraftID != nil && *req.FromDraftID == "" {
+		req.FromDraftID = nil
+	}
+	if req.FromDraftID != nil && len(*req.FromDraftID) > maxDraftIDLength {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid draft ID"})
 		return
 	}
 
@@ -1043,16 +1045,20 @@ func CreatePost(c *gin.Context, db *sql.DB) {
 				var memberCount int
 				if isMask.Valid && isMask.Bool {
 					// Masks are checked against episode_mask
-					_ = tx.QueryRow(
+					if err := tx.QueryRow(
 						"SELECT COUNT(*) FROM episode_mask WHERE episode_id = ? AND mask_id = ?",
 						episodeID, *req.CharacterProfileID,
-					).Scan(&memberCount)
+					).Scan(&memberCount); err != nil {
+						Services.LogDBError(db, "querying episode_mask", err)
+					}
 				} else if characterID != nil {
 					// Regular character profiles are checked against episode_character
-					_ = tx.QueryRow(
+					if err := tx.QueryRow(
 						"SELECT COUNT(*) FROM episode_character WHERE episode_id = ? AND character_id = ?",
 						episodeID, *characterID,
-					).Scan(&memberCount)
+					).Scan(&memberCount); err != nil {
+						Services.LogDBError(db, "querying episode_character", err)
+					}
 				}
 
 				if memberCount == 0 {
@@ -1071,7 +1077,9 @@ func CreatePost(c *gin.Context, db *sql.DB) {
 		if err := tx.QueryRow("SELECT eb.id FROM episode_base eb JOIN topics t ON t.id = eb.topic_id WHERE t.id = ?", req.TopicID).Scan(&episodeID); err == nil {
 			if err := tx.QueryRow("SELECT arc_id FROM arc_episodes WHERE episode_id = ?", episodeID).Scan(&arcID); err == nil {
 				var gmCount int
-				tx.QueryRow("SELECT COUNT(*) FROM arc_game_masters WHERE arc_id = ? AND user_id = ?", arcID, userID).Scan(&gmCount)
+				if err := tx.QueryRow("SELECT COUNT(*) FROM arc_game_masters WHERE arc_id = ? AND user_id = ?", arcID, userID).Scan(&gmCount); err != nil {
+					Services.LogDBError(db, "querying arc_game_masters", err)
+				}
 				if gmCount > 0 {
 					t := true
 					isGmPost = &t
@@ -1085,8 +1093,9 @@ func CreatePost(c *gin.Context, db *sql.DB) {
 	}
 
 	// Insert Post — INSERT IGNORE deduplicates via idempotency_key unique constraint
-	res, err := tx.Exec("INSERT IGNORE INTO posts (topic_id, author_user_id, content, date_created, use_character_profile, character_profile_id, guest_name, idempotency_key, is_gm_post) VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?)",
-		req.TopicID, userID, req.Content, req.UseCharacterProfile, req.CharacterProfileID, guestName, req.IdempotencyKey, isGmPost)
+	// from_draft_id stays on the post so draft saves that arrive after it are refused.
+	res, err := tx.Exec("INSERT IGNORE INTO posts (topic_id, author_user_id, content, date_created, use_character_profile, character_profile_id, guest_name, idempotency_key, is_gm_post, from_draft_id) VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?)",
+		req.TopicID, userID, req.Content, req.UseCharacterProfile, req.CharacterProfileID, guestName, req.IdempotencyKey, isGmPost, req.FromDraftID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to insert post: " + err.Error()})
 		return
@@ -1113,6 +1122,14 @@ func CreatePost(c *gin.Context, db *sql.DB) {
 		return
 	}
 
+	if req.FromDraftID != nil {
+		if _, err := tx.Exec(`UPDATE post_drafts SET is_published = 1 WHERE draft_id = ? AND user_id = ?`, *req.FromDraftID, userID); err != nil {
+			Services.LogDBError(db, "marking post_drafts published", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to mark draft published"})
+			return
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to commit transaction"})
 		return
@@ -1120,122 +1137,21 @@ func CreatePost(c *gin.Context, db *sql.DB) {
 
 	// Mark the new post as read for its author
 	if userID != 0 {
-		_ = Services.ActivityStorage.UpdateTopicView(db, userID, int64(req.TopicID), &postID)
+		_ = Services.SiteFor(db).Activity.UpdateTopicView(db, userID, int64(req.TopicID), &postID)
 	}
 
-	// Fetch topic name for notifications
-	var topicNameForNotif string
-	_ = db.QueryRow("SELECT name FROM topics WHERE id = ?", req.TopicID).Scan(&topicNameForNotif)
-
-	// Handle Mentions — format is @<username>\u200A or [quote ... user-id=X ...]
-	// Resolve author info once for all notifications in this post.
-	var authorName string
-	var authorCharacterID *int
-	var authorCharacterName *string
-	_ = db.QueryRow("SELECT username FROM users WHERE id = ?", userID).Scan(&authorName)
-	if req.UseCharacterProfile && req.CharacterProfileID != nil {
-		var charID int
-		var charName string
-		if err := db.QueryRow(
-			"SELECT character_id, cb.name FROM character_profile_base cpb JOIN character_base cb ON cpb.character_id = cb.id WHERE cpb.id = ?",
-			*req.CharacterProfileID,
-		).Scan(&charID, &charName); err == nil {
-			authorCharacterID = &charID
-			authorCharacterName = &charName
-		}
+	var characterProfileID *int
+	if req.UseCharacterProfile {
+		characterProfileID = req.CharacterProfileID
 	}
+	notifyMentionedUsers(db, userID, characterProfileID, int(postID), req.TopicID, req.Content)
 
-	sendMentionNotif := func(recipientID int) {
-		if recipientID == userID {
-			return
-		}
-		Events.Publish(db, Events.NotificationCreated, Events.NotificationEvent{
-			UserID:  recipientID,
-			Type:    "mention",
-			Message: fmt.Sprintf("%s mentioned you in %s", authorName, topicNameForNotif),
-			Data: Entities.NotificationMention{
-				UserId:        userID,
-				UserName:      authorName,
-				CharacterId:   authorCharacterID,
-				CharacterName: authorCharacterName,
-				PostId:        int(postID),
-				TopicId:       req.TopicID,
-				TopicName:     topicNameForNotif,
-			},
+	publishPostCreated(c, db, int(postID), int64(req.TopicID), subforumID)
+	if req.IsGmPost {
+		Events.Publish(db, Events.NpcUsed, Events.NpcUsedEvent{
+			PostID:  int(postID),
+			Content: req.Content,
 		})
-	}
-
-	notifiedUserIDs := map[int]bool{userID: true}
-
-	// 1. Quote tags with explicit user-id attribute: [quote ... user-id=X ...]
-	quoteUserIDRe := regexp.MustCompile(`\[quote[^\]]*\buser-id=(\d+)`)
-	for _, match := range quoteUserIDRe.FindAllStringSubmatch(req.Content, -1) {
-		if len(match) > 1 {
-			if uid, err := strconv.Atoi(match[1]); err == nil && !notifiedUserIDs[uid] {
-				notifiedUserIDs[uid] = true
-				sendMentionNotif(uid)
-			}
-		}
-	}
-
-	// 2. @mentions (username-based, skip already-notified users)
-	mentionRe := regexp.MustCompile(`@([^\x{200A}]+)\x{200A}`)
-	var usernames []string
-	seenNames := map[string]bool{}
-	for _, match := range mentionRe.FindAllStringSubmatch(req.Content, -1) {
-		if len(match) > 1 && !seenNames[match[1]] {
-			seenNames[match[1]] = true
-			usernames = append(usernames, match[1])
-		}
-	}
-	if len(usernames) > 0 {
-		query := "SELECT id FROM users WHERE username IN (?" + strings.Repeat(",?", len(usernames)-1) + ")"
-		args := make([]interface{}, len(usernames))
-		for i, u := range usernames {
-			args[i] = u
-		}
-		if rows, err := db.Query(query, args...); err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var uid int
-				if rows.Scan(&uid) == nil && !notifiedUserIDs[uid] {
-					notifiedUserIDs[uid] = true
-					sendMentionNotif(uid)
-				}
-			}
-		}
-	}
-
-	// Fetch additional data for the event
-	var topicName string
-	err = db.QueryRow("SELECT name FROM topics WHERE id = ?", req.TopicID).Scan(&topicName)
-	if err == nil {
-		// Fetch full post data
-		fullPost, postErr := Services.GetPostById(int(postID), db, Services.IsFeatureEnabled("currency", c))
-		if postErr != nil {
-			fmt.Printf("Error getting post details for event publishing: %v\n", postErr)
-		} else {
-			// Publish event to broadcast to all users
-			Events.Publish(db, Events.PostCreated, Events.PostCreatedEvent{
-				Type:       "post_created",
-				TopicID:    int64(req.TopicID),
-				SubforumID: subforumID,
-				Post:       *fullPost,
-			})
-		}
-		if req.IsGmPost {
-			Events.Publish(db, Events.NpcUsed, Events.NpcUsedEvent{
-				PostID:  int(postID),
-				Content: req.Content,
-			})
-		}
-	}
-
-	if req.FromDraftID != nil && *req.FromDraftID != "" {
-		_, _ = db.Exec(
-			`UPDATE post_drafts SET is_published = 1, post_id = ? WHERE draft_id = ?`,
-			postID, *req.FromDraftID,
-		)
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"message": "Post created successfully", "post_id": postID})
@@ -1244,7 +1160,7 @@ func CreatePost(c *gin.Context, db *sql.DB) {
 func PreviewPost(c *gin.Context, db *sql.DB) {
 	var req CreatePostRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -1264,7 +1180,7 @@ func PreviewPost(c *gin.Context, db *sql.DB) {
 	var previewSubforumID int
 	if req.TopicID != 0 {
 		if err := db.QueryRow("SELECT type, COALESCE(subforum_id, 0) FROM topics WHERE id = ?", req.TopicID).Scan(&topicType, &previewSubforumID); err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Topic not found"})
+			Middlewares.Fail(c, http.StatusBadRequest, "Topic not found")
 			c.Abort()
 			return
 		}
@@ -1272,12 +1188,12 @@ func PreviewPost(c *gin.Context, db *sql.DB) {
 		previewSubforumID = *req.SubforumID
 		topicType = int(Entities.GeneralTopic)
 	} else {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "topic_id or subforum_id is required"})
+		Middlewares.Fail(c, http.StatusBadRequest, "topic_id or subforum_id is required")
 		c.Abort()
 		return
 	}
 	if hasPerm, err := Services.HasPermission(userID, fmt.Sprintf("subforum_read:%d", previewSubforumID), db); err != nil || !hasPerm {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Topic not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
 		c.Abort()
 		return
 	}
@@ -1363,21 +1279,21 @@ func PreviewPost(c *gin.Context, db *sql.DB) {
 func UpdatePost(c *gin.Context, db *sql.DB) {
 	postID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid post ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid post ID")
 		c.Abort()
 		return
 	}
 
 	var req UpdatePostRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
 
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
@@ -1397,9 +1313,9 @@ func UpdatePost(c *gin.Context, db *sql.DB) {
 	`, postID).Scan(&authorUserID, &oldCharacterProfileID, &postDateCreated, &topicIDForUpdate, &subforumID, &topicTypeForUpdate)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Post not found"})
+			Middlewares.Fail(c, http.StatusNotFound, "Post not found")
 		} else {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch post details: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch post details: "+err.Error())
 		}
 		c.Abort()
 		return
@@ -1422,7 +1338,7 @@ func UpdatePost(c *gin.Context, db *sql.DB) {
 	}
 
 	if !canEdit {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "You do not have permission to edit this post"})
+		Middlewares.Fail(c, http.StatusForbidden, "You do not have permission to edit this post")
 		c.Abort()
 		return
 	}
@@ -1430,7 +1346,7 @@ func UpdatePost(c *gin.Context, db *sql.DB) {
 	// 3. Update post content
 	_, err = db.Exec("UPDATE posts SET content = ? WHERE id = ?", req.Content, postID)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to update post: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to update post: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -1452,12 +1368,12 @@ func UpdatePost(c *gin.Context, db *sql.DB) {
 				WHERE cpb.id = ?
 			`, *req.CharacterProfileID).Scan(&profileOwnerUserID, &characterID, &isMask)
 			if err != nil {
-				_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Character profile not found"})
+				Middlewares.Fail(c, http.StatusNotFound, "Character profile not found")
 				c.Abort()
 				return
 			}
 			if profileOwnerUserID != authorUserID {
-				_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "This character profile does not belong to the post author"})
+				Middlewares.Fail(c, http.StatusForbidden, "This character profile does not belong to the post author")
 				c.Abort()
 				return
 			}
@@ -1465,25 +1381,31 @@ func UpdatePost(c *gin.Context, db *sql.DB) {
 			// For episode topics verify the character/mask is a participant
 			if Entities.TopicType(topicTypeForUpdate) == Entities.EpisodeTopic {
 				var openToEveryone bool
-				_ = db.QueryRow("SELECT open_to_everyone FROM episode_base WHERE topic_id = ?", topicIDForUpdate).Scan(&openToEveryone)
+				if err := db.QueryRow("SELECT open_to_everyone FROM episode_base WHERE topic_id = ?", topicIDForUpdate).Scan(&openToEveryone); err != nil {
+					Services.LogDBError(db, "querying episode_base", err)
+				}
 
 				if !openToEveryone {
 					var episodeID int
 					if err := db.QueryRow("SELECT id FROM episode_base WHERE topic_id = ?", topicIDForUpdate).Scan(&episodeID); err != nil {
-						_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to resolve episode"})
+						Middlewares.Fail(c, http.StatusInternalServerError, "Failed to resolve episode")
 						c.Abort()
 						return
 					}
 					var memberCount int
 					if isMask.Valid && isMask.Bool {
-						_ = db.QueryRow("SELECT COUNT(*) FROM episode_mask WHERE episode_id = ? AND mask_id = ?",
-							episodeID, *req.CharacterProfileID).Scan(&memberCount)
+						if err := db.QueryRow("SELECT COUNT(*) FROM episode_mask WHERE episode_id = ? AND mask_id = ?",
+							episodeID, *req.CharacterProfileID).Scan(&memberCount); err != nil {
+							Services.LogDBError(db, "querying episode_mask", err)
+						}
 					} else if characterID.Valid {
-						_ = db.QueryRow("SELECT COUNT(*) FROM episode_character WHERE episode_id = ? AND character_id = ?",
-							episodeID, characterID.Int64).Scan(&memberCount)
+						if err := db.QueryRow("SELECT COUNT(*) FROM episode_character WHERE episode_id = ? AND character_id = ?",
+							episodeID, characterID.Int64).Scan(&memberCount); err != nil {
+							Services.LogDBError(db, "querying episode_character", err)
+						}
 					}
 					if memberCount == 0 {
-						_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "This character is not a participant in this scene"})
+						Middlewares.Fail(c, http.StatusForbidden, "This character is not a participant in this scene")
 						c.Abort()
 						return
 					}
@@ -1509,10 +1431,12 @@ func UpdatePost(c *gin.Context, db *sql.DB) {
 		if !*req.UseCharacterProfile {
 			newProfileID = nil
 		}
-		_, _ = db.Exec(
+		if _, err := db.Exec(
 			"UPDATE posts SET character_profile_id = ?, use_character_profile = ? WHERE id = ?",
 			newProfileID, *req.UseCharacterProfile, postID,
-		)
+		); err != nil {
+			Services.LogDBError(db, "updating posts", err)
+		}
 
 		Events.Publish(db, Events.PostProfileChanged, Events.PostProfileChangedEvent{
 			PostID:          postID,
@@ -1544,18 +1468,17 @@ func UpdatePost(c *gin.Context, db *sql.DB) {
 	c.JSON(http.StatusOK, updatedPost)
 }
 
-
 func DeletePost(c *gin.Context, db *sql.DB) {
 	postID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid post ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid post ID")
 		c.Abort()
 		return
 	}
 
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
@@ -1564,38 +1487,31 @@ func DeletePost(c *gin.Context, db *sql.DB) {
 	var authorUserID int
 	var subforumID int
 	var topicID int64
+	var isOpeningPost bool
 	err = db.QueryRow(`
-		SELECT p.author_user_id, t.subforum_id, p.topic_id
+		SELECT p.author_user_id, t.subforum_id, p.topic_id, `+Services.OpeningPostSQL+`
 		FROM posts p
 		JOIN topics t ON p.topic_id = t.id
 		WHERE p.id = ? AND (p.is_deleted IS NULL OR p.is_deleted <> 1)
-	`, postID).Scan(&authorUserID, &subforumID, &topicID)
+	`, postID).Scan(&authorUserID, &subforumID, &topicID, &isOpeningPost)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Post not found"})
+			Middlewares.Fail(c, http.StatusNotFound, "Post not found")
 		} else {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch post details: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch post details: "+err.Error())
 		}
 		c.Abort()
 		return
 	}
 
 	// 2. Check permissions
-	canDelete := false
-	if userID == authorUserID {
-		permission := fmt.Sprintf("subforum_delete_own_post:%d", subforumID)
-		if hasPerm, err := Services.HasPermission(userID, permission, db); err == nil && hasPerm {
-			canDelete = true
-		}
-	} else {
-		permission := fmt.Sprintf("subforum_delete_others_post:%d", subforumID)
-		if hasPerm, err := Services.HasPermission(userID, permission, db); err == nil && hasPerm {
-			canDelete = true
-		}
+	if isOpeningPost {
+		Middlewares.Fail(c, http.StatusForbidden, "The first post of a topic cannot be deleted; delete the topic instead")
+		c.Abort()
+		return
 	}
-
-	if !canDelete {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "You do not have permission to delete this post"})
+	if !Services.CanDeletePost(userID, authorUserID, subforumID, false, db) {
+		Middlewares.Fail(c, http.StatusForbidden, "You do not have permission to delete this post")
 		c.Abort()
 		return
 	}
@@ -1603,7 +1519,7 @@ func DeletePost(c *gin.Context, db *sql.DB) {
 	// 3. Soft-delete the post
 	_, err = db.Exec("UPDATE posts SET is_deleted = 1 WHERE id = ?", postID)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to delete post: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to delete post: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -1622,21 +1538,21 @@ func DeletePost(c *gin.Context, db *sql.DB) {
 func UpdateTopic(c *gin.Context, db *sql.DB) {
 	topicID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid topic ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid topic ID")
 		c.Abort()
 		return
 	}
 
 	var req UpdateTopicRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
 
 	userID := Services.GetUserIdFromContext(c)
 	if userID == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
 		c.Abort()
 		return
 	}
@@ -1649,9 +1565,9 @@ func UpdateTopic(c *gin.Context, db *sql.DB) {
 	err = db.QueryRow(query, topicID).Scan(&authorUserID, &subforumID, &topicType)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Topic not found"})
+			Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
 		} else {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch topic details: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch topic details: "+err.Error())
 		}
 		c.Abort()
 		return
@@ -1661,7 +1577,7 @@ func UpdateTopic(c *gin.Context, db *sql.DB) {
 	var currentStatus Entities.TopicStatus
 	if err := db.QueryRow("SELECT status FROM topics WHERE id = ?", topicID).Scan(&currentStatus); err == nil {
 		if currentStatus == Entities.FullTopic {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "Cannot update a full topic"})
+			Middlewares.Fail(c, http.StatusForbidden, "Cannot update a full topic")
 			c.Abort()
 			return
 		}
@@ -1669,7 +1585,7 @@ func UpdateTopic(c *gin.Context, db *sql.DB) {
 
 	// Verify topic type is general
 	if topicType != Entities.GeneralTopic {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Only general topics can be updated via this endpoint"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Only general topics can be updated via this endpoint")
 		c.Abort()
 		return
 	}
@@ -1691,14 +1607,14 @@ func UpdateTopic(c *gin.Context, db *sql.DB) {
 	}
 
 	if !canEdit {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "You do not have permission to edit this topic"})
+		Middlewares.Fail(c, http.StatusForbidden, "You do not have permission to edit this topic")
 		c.Abort()
 		return
 	}
 
 	// 3. Validate requested status — FullTopic is system-managed and cannot be set manually
 	if req.Status != nil && *req.Status == Entities.FullTopic {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "FullTopic status cannot be set manually"})
+		Middlewares.Fail(c, http.StatusForbidden, "FullTopic status cannot be set manually")
 		c.Abort()
 		return
 	}
@@ -1728,16 +1644,18 @@ func UpdateTopic(c *gin.Context, db *sql.DB) {
 	args = append(args, topicID)
 	_, err = db.Exec("UPDATE topics SET "+strings.Join(setClauses, ", ")+" WHERE id = ?", args...)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to update topic: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to update topic: "+err.Error())
 		c.Abort()
 		return
 	}
 
 	if req.Name != nil {
-		_, _ = db.Exec(
+		if _, err := db.Exec(
 			"UPDATE subforums SET last_post_topic_name = ? WHERE last_post_topic_id = ?",
 			*req.Name, topicID,
-		)
+		); err != nil {
+			Services.LogDBError(db, "updating subforums", err)
+		}
 	}
 
 	if req.Status != nil {
@@ -1760,12 +1678,12 @@ func BulkUpdateTopics(c *gin.Context, db *sql.DB) {
 		IsSticky *bool                 `json:"is_sticky"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
 	if len(req.TopicIDs) == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "topic_ids must not be empty"})
+		Middlewares.Fail(c, http.StatusBadRequest, "topic_ids must not be empty")
 		c.Abort()
 		return
 	}
@@ -1774,7 +1692,7 @@ func BulkUpdateTopics(c *gin.Context, db *sql.DB) {
 		return
 	}
 	if req.Status != nil && (*req.Status == Entities.FullTopic || *req.Status == Entities.DeletedTopic) {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: "FullTopic and DeletedTopic statuses cannot be set via bulk update"})
+		Middlewares.Fail(c, http.StatusForbidden, "FullTopic and DeletedTopic statuses cannot be set via bulk update")
 		c.Abort()
 		return
 	}
@@ -1793,7 +1711,7 @@ func BulkUpdateTopics(c *gin.Context, db *sql.DB) {
 		idArgs...,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch topics: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch topics: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -1809,17 +1727,17 @@ func BulkUpdateTopics(c *gin.Context, db *sql.DB) {
 		var tID, subforumID int
 		var status Entities.TopicStatus
 		if err := rows.Scan(&tID, &subforumID, &status); err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to scan topic: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to scan topic: "+err.Error())
 			c.Abort()
 			return
 		}
 		if status == Entities.FullTopic {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: fmt.Sprintf("Topic %d is full and cannot be updated", tID)})
+			Middlewares.Fail(c, http.StatusForbidden, fmt.Sprintf("Topic %d is full and cannot be updated", tID))
 			c.Abort()
 			return
 		}
 		if status == Entities.DeletedTopic {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: fmt.Sprintf("Topic %d is deleted and cannot be updated", tID)})
+			Middlewares.Fail(c, http.StatusForbidden, fmt.Sprintf("Topic %d is deleted and cannot be updated", tID))
 			c.Abort()
 			return
 		}
@@ -1831,7 +1749,7 @@ func BulkUpdateTopics(c *gin.Context, db *sql.DB) {
 	for subforumID := range subforumSeen {
 		perm := fmt.Sprintf("subforum_edit_others_topic:%d", subforumID)
 		if ok, err := Services.HasPermission(userID, perm, db); err != nil || !ok {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusForbidden, Message: fmt.Sprintf("No permission to edit topics in subforum %d", subforumID)})
+			Middlewares.Fail(c, http.StatusForbidden, fmt.Sprintf("No permission to edit topics in subforum %d", subforumID))
 			c.Abort()
 			return
 		}
@@ -1854,7 +1772,7 @@ func BulkUpdateTopics(c *gin.Context, db *sql.DB) {
 		args...,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to update topics: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to update topics: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -1907,7 +1825,7 @@ func GetActiveTopics(c *gin.Context, db *sql.DB) {
 	// Get visible subforum IDs based on user permissions
 	visibleSubforumIDs, err := Services.GetVisibleSubforums(userID, "subforum_read", db)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to determine visible subforums: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to determine visible subforums: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -1978,12 +1896,11 @@ func GetActiveTopics(c *gin.Context, db *sql.DB) {
 
 	rows, err := db.Query(query, args...)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get active topics: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get active topics: "+err.Error())
 		c.Abort()
 		return
 	}
 	defer rows.Close()
-
 
 	var topics []ViewforumRow
 	for rows.Next() {
@@ -2028,7 +1945,6 @@ func GetUserSubscribedTopics(c *gin.Context, db *sql.DB) {
 		return
 	}
 
-
 	query := `
 		SELECT t.id, t.status, t.name, t.type, t.date_last_post, t.post_number,
 		       t.author_user_id, u.username as author_username,
@@ -2049,7 +1965,7 @@ func GetUserSubscribedTopics(c *gin.Context, db *sql.DB) {
 
 	rows, err := db.Query(query, userID, userID, Entities.DeletedTopic)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get subscribed topics: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get subscribed topics: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2114,7 +2030,7 @@ func GetActiveTopicCount(c *gin.Context, db *sql.DB) {
 	// Get visible subforum IDs based on user permissions
 	visibleSubforumIDs, err := Services.GetVisibleSubforums(userID, "subforum_read", db)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to determine visible subforums: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to determine visible subforums: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2171,7 +2087,7 @@ func GetActiveTopicCount(c *gin.Context, db *sql.DB) {
 	var count int
 	err = db.QueryRow(query, args...).Scan(&count)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get active topic count: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get active topic count: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2185,31 +2101,31 @@ func MoveTopics(c *gin.Context, db *sql.DB) {
 		TopicIDs   []int `json:"topic_ids" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
 
 	if len(req.TopicIDs) == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "topic_ids must not be empty"})
+		Middlewares.Fail(c, http.StatusBadRequest, "topic_ids must not be empty")
 		c.Abort()
 		return
 	}
 
 	var exists bool
 	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM subforums WHERE id = ?)", req.SubforumID).Scan(&exists); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to verify subforum: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to verify subforum: "+err.Error())
 		c.Abort()
 		return
 	}
 	if !exists {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Target subforum not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Target subforum not found")
 		c.Abort()
 		return
 	}
 
 	if err := Services.MoveTopics(db, req.TopicIDs, req.SubforumID); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to move topics: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to move topics: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2223,12 +2139,12 @@ func MovePosts(c *gin.Context, db *sql.DB) {
 		TargetTopicID int   `json:"target_topic_id" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
 	if len(req.PostIDs) == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "post_ids must not be empty"})
+		Middlewares.Fail(c, http.StatusBadRequest, "post_ids must not be empty")
 		c.Abort()
 		return
 	}
@@ -2241,23 +2157,21 @@ func MovePosts(c *gin.Context, db *sql.DB) {
 		req.TargetTopicID,
 	).Scan(&targetStatus, &targetSubforumID, &targetPostNumber); err != nil {
 		if err == sql.ErrNoRows {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Target topic not found"})
+			Middlewares.Fail(c, http.StatusNotFound, "Target topic not found")
 		} else {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to verify target topic: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to verify target topic: "+err.Error())
 		}
 		c.Abort()
 		return
 	}
 	if targetStatus == Entities.DeletedTopic {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Target topic is deleted"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Target topic is deleted")
 		c.Abort()
 		return
 	}
 	if targetPostNumber+len(req.PostIDs) > Entities.TopicPostCap {
-		_ = c.Error(&Middlewares.AppError{
-			Code:    http.StatusUnprocessableEntity,
-			Message: fmt.Sprintf("Moving %d posts would exceed the topic limit of %d (current: %d)", len(req.PostIDs), Entities.TopicPostCap, targetPostNumber),
-		})
+		Middlewares.Fail(c, http.StatusUnprocessableEntity,
+			fmt.Sprintf("Moving %d posts would exceed the topic limit of %d (current: %d)", len(req.PostIDs), Entities.TopicPostCap, targetPostNumber))
 		c.Abort()
 		return
 	}
@@ -2274,7 +2188,7 @@ func MovePosts(c *gin.Context, db *sql.DB) {
 		postIDArgs...,
 	)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch source topics: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch source topics: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2299,7 +2213,7 @@ func MovePosts(c *gin.Context, db *sql.DB) {
 		fmt.Sprintf("UPDATE posts SET topic_id = ? WHERE id IN (%s)", placeholders),
 		moveArgs...,
 	); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to move posts: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to move posts: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2319,83 +2233,74 @@ func BatchDeleteTopics(c *gin.Context, db *sql.DB) {
 		TopicIDs []int `json:"topic_ids" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid request body: " + err.Error()})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		c.Abort()
 		return
 	}
 	if len(req.TopicIDs) == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "topic_ids must not be empty"})
+		Middlewares.Fail(c, http.StatusBadRequest, "topic_ids must not be empty")
 		c.Abort()
 		return
 	}
 
-	placeholders := strings.Repeat("?,", len(req.TopicIDs)-1) + "?"
-	idArgs := make([]interface{}, len(req.TopicIDs))
-	for i, id := range req.TopicIDs {
-		idArgs[i] = id
-	}
-
-	// Collect subforum IDs and episode IDs before deleting for stats and character update
-	sourceRows, err := db.Query(
-		fmt.Sprintf("SELECT DISTINCT subforum_id FROM topics WHERE id IN (%s)", placeholders),
-		idArgs...,
-	)
+	deleted, err := Services.DeleteTopics(db, req.TopicIDs)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to fetch topic subforums: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to delete topics: "+err.Error())
 		c.Abort()
 		return
 	}
-	var subforumIDs []int
-	for sourceRows.Next() {
-		var sfID int
-		if sourceRows.Scan(&sfID) == nil {
-			subforumIDs = append(subforumIDs, sfID)
-		}
-	}
-	sourceRows.Close()
-
-	episodeArgs := append(append([]interface{}{}, idArgs...), Entities.EpisodeTopic)
-	epRows, _ := db.Query(
-		fmt.Sprintf("SELECT e.id FROM episode_base e JOIN topics t ON t.id = e.topic_id WHERE t.id IN (%s) AND t.type = ?", placeholders),
-		episodeArgs...,
-	)
-	var episodeIDs []int
-	if epRows != nil {
-		for epRows.Next() {
-			var epID int
-			if epRows.Scan(&epID) == nil {
-				episodeIDs = append(episodeIDs, epID)
-			}
-		}
-		epRows.Close()
-	}
-
-	deleteArgs := append([]interface{}{Entities.DeletedTopic}, idArgs...)
-	result, err := db.Exec(
-		fmt.Sprintf("UPDATE topics SET status = ?, subforum_id = NULL WHERE id IN (%s)", placeholders),
-		deleteArgs...,
-	)
-	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to delete topics: " + err.Error()})
-		c.Abort()
-		return
-	}
-
-	deleted, _ := result.RowsAffected()
 	c.JSON(http.StatusOK, gin.H{"deleted": deleted})
+}
 
-	if len(subforumIDs) > 0 {
-		Events.Publish(db, Events.TopicsDeleted, Events.TopicsDeletedEvent{TopicIDs: req.TopicIDs, SubforumIDs: subforumIDs})
+// DeleteTopic soft-deletes a single topic for its author (subforum_delete_topic) or a
+// moderator (subforum_delete_others_topic).
+func DeleteTopic(c *gin.Context, db *sql.DB) {
+	topicID, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid topic ID")
+		c.Abort()
+		return
 	}
-	if len(episodeIDs) > 0 {
-		Events.Publish(db, Events.EpisodeTopicsDeleted, Events.EpisodeTopicsDeletedEvent{EpisodeIDs: episodeIDs})
+
+	userID := Services.GetUserIdFromContext(c)
+	if userID == 0 {
+		Middlewares.Fail(c, http.StatusUnauthorized, "Unauthorized")
+		c.Abort()
+		return
 	}
+
+	var authorUserID, subforumID int
+	err = db.QueryRow("SELECT author_user_id, subforum_id FROM topics WHERE id = ? AND status != ?", topicID, Entities.DeletedTopic).
+		Scan(&authorUserID, &subforumID)
+	if err == sql.ErrNoRows {
+		Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
+		c.Abort()
+		return
+	}
+	if err != nil {
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to fetch topic: "+err.Error())
+		c.Abort()
+		return
+	}
+
+	if !Services.CanDeleteTopic(userID, authorUserID, subforumID, db) {
+		Middlewares.Fail(c, http.StatusForbidden, "You do not have permission to delete this topic")
+		c.Abort()
+		return
+	}
+
+	if _, err := Services.DeleteTopics(db, []int{topicID}); err != nil {
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to delete topic: "+err.Error())
+		c.Abort()
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"subforum_id": subforumID})
 }
 
 func GetPostById(c *gin.Context, db *sql.DB) {
 	postID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid post ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid post ID")
 		c.Abort()
 		return
 	}
@@ -2405,31 +2310,31 @@ func GetPostById(c *gin.Context, db *sql.DB) {
 	var subforumID int
 	err = db.QueryRow(`SELECT t.subforum_id FROM posts p JOIN topics t ON p.topic_id = t.id WHERE p.id = ?`, postID).Scan(&subforumID)
 	if err == sql.ErrNoRows {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Post not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Post not found")
 		c.Abort()
 		return
 	}
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get post: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get post: "+err.Error())
 		c.Abort()
 		return
 	}
 
 	permission := fmt.Sprintf("subforum_read:%d", subforumID)
 	if hasPerm, err := Services.HasPermission(userID, permission, db); err != nil || !hasPerm {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Post not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Post not found")
 		c.Abort()
 		return
 	}
 
 	post, err := Services.GetPostById(postID, db, Services.IsFeatureEnabled("currency", c))
 	if err == sql.ErrNoRows {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Post not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Post not found")
 		c.Abort()
 		return
 	}
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get post: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get post: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2443,21 +2348,21 @@ func SubscribeToTopic(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	topicID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid topic ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid topic ID")
 		c.Abort()
 		return
 	}
 
 	var exists int
 	if err := db.QueryRow("SELECT COUNT(*) FROM topics WHERE id = ?", topicID).Scan(&exists); err != nil || exists == 0 {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusNotFound, Message: "Topic not found"})
+		Middlewares.Fail(c, http.StatusNotFound, "Topic not found")
 		c.Abort()
 		return
 	}
 
 	_, err = db.Exec("INSERT IGNORE INTO user_topic_subscription (user_id, topic_id) VALUES (?, ?)", userID, topicID)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to subscribe: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to subscribe: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -2469,14 +2374,14 @@ func UnsubscribeFromTopic(c *gin.Context, db *sql.DB) {
 	userID := Services.GetUserIdFromContext(c)
 	topicID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid topic ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid topic ID")
 		c.Abort()
 		return
 	}
 
 	_, err = db.Exec("DELETE FROM user_topic_subscription WHERE user_id = ? AND topic_id = ?", userID, topicID)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to unsubscribe: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to unsubscribe: "+err.Error())
 		c.Abort()
 		return
 	}

@@ -21,7 +21,7 @@ func GetPostsByUser(c *gin.Context, db *sql.DB) {
 
 	userID, err := strconv.Atoi(userIDStr)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusBadRequest, Message: "Invalid user ID"})
+		Middlewares.Fail(c, http.StatusBadRequest, "Invalid user ID")
 		c.Abort()
 		return
 	}
@@ -54,23 +54,25 @@ func GetPostsByUser(c *gin.Context, db *sql.DB) {
 
 	countArgs := append(append([]interface{}{userID}, sfArgs...), Entities.DeletedTopic)
 	var totalPosts int
-	_ = db.QueryRow(
+	if err := db.QueryRow(
 		fmt.Sprintf(
 			"SELECT COUNT(*) FROM posts p JOIN topics t ON p.topic_id = t.id WHERE p.author_user_id = ? AND t.subforum_id IN (%s) AND (p.is_deleted IS NULL OR p.is_deleted <> 1) AND t.status != ?",
 			sfInClause,
 		),
 		countArgs...,
-	).Scan(&totalPosts)
+	).Scan(&totalPosts); err != nil {
+		Services.LogDBError(db, "running query", err)
+	}
 
 	var configJSON string
 	if err := db.QueryRow("SELECT config FROM custom_field_config WHERE entity_type = 'character_profile'").Scan(&configJSON); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get character profile config: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get character profile config: "+err.Error())
 		c.Abort()
 		return
 	}
 	var customConfig []Entities.CustomFieldConfig
 	if err := json.Unmarshal([]byte(configJSON), &customConfig); err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to parse character profile config: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to parse character profile config: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -100,7 +102,8 @@ func GetPostsByUser(c *gin.Context, db *sql.DB) {
 			u.signature as user_signature,
 			t.subforum_id, t.type as topic_type, t.name as topic_name,
 			ec.custom_avatar as episode_custom_avatar,
-			p.is_gm_post
+			p.is_gm_post,
+			`+Services.OpeningPostSQL+` as is_opening_post
 			%s
 		FROM posts p
 		JOIN topics t ON p.topic_id = t.id
@@ -118,7 +121,7 @@ func GetPostsByUser(c *gin.Context, db *sql.DB) {
 
 	rows, err := db.Query(query, mainArgs...)
 	if err != nil {
-		_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to get posts: " + err.Error()})
+		Middlewares.Fail(c, http.StatusInternalServerError, "Failed to get posts: "+err.Error())
 		c.Abort()
 		return
 	}
@@ -146,7 +149,7 @@ func GetPostsByUser(c *gin.Context, db *sql.DB) {
 			}
 		}
 		if err := rows.Scan(values...); err != nil {
-			_ = c.Error(&Middlewares.AppError{Code: http.StatusInternalServerError, Message: "Failed to scan post data: " + err.Error()})
+			Middlewares.Fail(c, http.StatusInternalServerError, "Failed to scan post data: "+err.Error())
 			c.Abort()
 			return
 		}
@@ -202,18 +205,7 @@ func GetPostsByUser(c *gin.Context, db *sql.DB) {
 		}
 		post.CanEdit = &canEdit
 
-		canDelete := false
-		if currentUserID != 0 {
-			if currentUserID == post.AuthorUserId {
-				if hasPerm, err := Services.HasPermission(currentUserID, fmt.Sprintf("subforum_delete_own_post:%d", subforumID), db); err == nil && hasPerm {
-					canDelete = true
-				}
-			} else {
-				if hasPerm, err := Services.HasPermission(currentUserID, fmt.Sprintf("subforum_delete_others_post:%d", subforumID), db); err == nil && hasPerm {
-					canDelete = true
-				}
-			}
-		}
+		canDelete := Services.CanDeletePost(currentUserID, post.AuthorUserId, subforumID, rowMap["is_opening_post"] == "1", db)
 		post.CanDelete = &canDelete
 
 		if post.UseCharacterProfile {
@@ -250,20 +242,7 @@ func GetPostsByUser(c *gin.Context, db *sql.DB) {
 				charProfile.Signature = &sigStr
 				charProfile.SignatureHtml = &sigHtml
 			}
-			customFields := make(map[string]Entities.CustomFieldValue)
-			for _, field := range customConfig {
-				if val, ok := rowMap[field.MachineFieldName]; ok {
-					cfValue := Entities.CustomFieldValue{Content: val}
-					if field.FieldType == "text" {
-						if s, ok := val.(string); ok {
-							cfValue.ContentHtml = Services.ParseBBCode(s)
-						}
-					} else if field.FieldType == "select" && field.Options != nil {
-						cfValue.Content = Services.ResolveSelectField(val, field.Options)
-					}
-					customFields[field.MachineFieldName] = cfValue
-				}
-			}
+			customFields := Services.RenderProfileFields(customConfig, rowMap)
 			charProfile.CustomFields.CustomFields = customFields
 			charProfile.CustomFields.FieldConfig = customConfig
 			charProfile.Factions = []Entities.Faction{}

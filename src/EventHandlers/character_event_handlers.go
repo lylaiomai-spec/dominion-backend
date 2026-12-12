@@ -4,8 +4,8 @@ import (
 	"cuento-backend/src/Entities"
 	"cuento-backend/src/Events"
 	"cuento-backend/src/Features"
+	"cuento-backend/src/Logging"
 	"cuento-backend/src/Services"
-	"cuento-backend/src/Websockets"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -21,16 +21,18 @@ func RegisterCharacterEventHandlers() {
 		}
 
 		if _, err := db.Exec("UPDATE global_stats SET stat_value = stat_value + 1 WHERE stat_name = 'total_character_number'"); err != nil {
-			fmt.Printf("Error updating total_character_number on create: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error updating total_character_number on create: %v", err)
 		}
 		if _, err := db.Exec("UPDATE global_stats SET stat_value = stat_value + 1 WHERE stat_name = 'total_topic_number'"); err != nil {
-			fmt.Printf("Error updating global topic stats on character created: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error updating global topic stats on character created: %v", err)
 		}
 
 		var username string
-		_ = db.QueryRow("SELECT username FROM users WHERE id = ?", event.AuthorUserID).Scan(&username)
+		if err := db.QueryRow("SELECT username FROM users WHERE id = ?", event.AuthorUserID).Scan(&username); err != nil {
+			Services.LogDBError(db, "querying users", err)
+		}
 		if _, err := db.Exec("UPDATE subforums SET topic_number = COALESCE(topic_number, 0) + 1, show_last_topic = true, last_post_topic_id = ?, last_post_topic_name = ?, date_last_post = NOW(), last_post_author_user_name = ? WHERE id = ?", event.TopicID, event.TopicName, username, event.SubforumID); err != nil {
-			fmt.Printf("Error updating subforum topic count for character: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error updating subforum topic count for character: %v", err)
 		}
 	})
 
@@ -46,9 +48,13 @@ func RegisterCharacterEventHandlers() {
 			return
 		}
 		if isActive {
-			_, _ = db.Exec("UPDATE global_stats SET stat_value = stat_value + 1 WHERE stat_name = 'total_active_character_number'")
+			if _, err := db.Exec("UPDATE global_stats SET stat_value = stat_value + 1 WHERE stat_name = 'total_active_character_number'"); err != nil {
+				Services.LogDBError(db, "updating global_stats", err)
+			}
 		} else {
-			_, _ = db.Exec("UPDATE global_stats SET stat_value = GREATEST(stat_value - 1, 0) WHERE stat_name = 'total_active_character_number'")
+			if _, err := db.Exec("UPDATE global_stats SET stat_value = GREATEST(stat_value - 1, 0) WHERE stat_name = 'total_active_character_number'"); err != nil {
+				Services.LogDBError(db, "updating global_stats", err)
+			}
 		}
 	})
 
@@ -58,10 +64,12 @@ func RegisterCharacterEventHandlers() {
 		if !ok || event.CharacterCount == 0 {
 			return
 		}
-		_, _ = db.Exec(
+		if _, err := db.Exec(
 			"UPDATE global_stats SET stat_value = GREATEST(stat_value - ?, 0) WHERE stat_name = 'total_character_number'",
 			event.CharacterCount,
-		)
+		); err != nil {
+			Services.LogDBError(db, "updating global_stats", err)
+		}
 	})
 
 	// Subscriber: Auto-deactivate episodes that had exactly 2 participants when one character is deactivated.
@@ -71,58 +79,8 @@ func RegisterCharacterEventHandlers() {
 			return
 		}
 
-		rows, err := db.Query(`
-			SELECT eb.id, eb.topic_id, t.subforum_id, t.status
-			FROM episode_base eb
-			JOIN topics t ON t.id = eb.topic_id
-			WHERE eb.episode_status = ?
-			  AND EXISTS (
-			      SELECT 1 FROM episode_character ec
-			      WHERE ec.episode_id = eb.id AND ec.character_id = ?
-			  )
-			  AND (SELECT COUNT(*) FROM episode_character ec2 WHERE ec2.episode_id = eb.id) = 2`,
-			Entities.ActiveEpisode, event.CharacterID,
-		)
-		if err != nil {
-			fmt.Printf("Error querying episodes for auto-deactivate on character %d: %v\n", event.CharacterID, err)
-			return
-		}
-		defer rows.Close()
-
-		type episodeRow struct {
-			id, topicID, subforumID, oldTopicStatus int
-		}
-		var episodes []episodeRow
-		for rows.Next() {
-			var r episodeRow
-			if rows.Scan(&r.id, &r.topicID, &r.subforumID, &r.oldTopicStatus) == nil {
-				episodes = append(episodes, r)
-			}
-		}
-
-		for _, ep := range episodes {
-			if _, err := db.Exec(
-				"UPDATE episode_base SET episode_status = ? WHERE id = ?",
-				Entities.InactiveEpisode, ep.id,
-			); err != nil {
-				fmt.Printf("Error deactivating episode %d: %v\n", ep.id, err)
-				continue
-			}
-			if _, err := db.Exec(
-				"UPDATE topics SET status = ? WHERE id = ?",
-				Entities.InactiveTopic, ep.topicID,
-			); err != nil {
-				fmt.Printf("Error deactivating topic %d for episode %d: %v\n", ep.topicID, ep.id, err)
-				continue
-			}
-			if ep.oldTopicStatus != int(Entities.InactiveTopic) {
-				Events.Publish(db, Events.TopicStatusChanged, Events.TopicStatusChangedEvent{
-					TopicID:    int64(ep.topicID),
-					SubforumID: ep.subforumID,
-					OldStatus:  ep.oldTopicStatus,
-					NewStatus:  int(Entities.InactiveTopic),
-				})
-			}
+		if err := DeactivateTwoPersonEpisodes(db, event.CharacterID); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error auto-deactivating episodes of character %d: %v", event.CharacterID, err)
 		}
 	})
 
@@ -137,14 +95,14 @@ func RegisterCharacterEventHandlers() {
 		var topicID int
 		err := db.QueryRow("SELECT topic_id FROM character_base WHERE id = ?", event.CharacterID).Scan(&topicID)
 		if err != nil {
-			fmt.Printf("Error getting topic ID for welcome message: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error getting topic ID for welcome message: %v", err)
 			return
 		}
 
 		// Insert welcome post from "System" (user_id = 1)
 		res, err := db.Exec("INSERT INTO posts (topic_id, author_user_id, content, date_created) VALUES (?, 1, 'Welcome to the game!', NOW())", topicID)
 		if err != nil {
-			fmt.Printf("Error posting welcome message: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error posting welcome message: %v", err)
 			return
 		}
 
@@ -152,7 +110,7 @@ func RegisterCharacterEventHandlers() {
 
 		// Notify anyone reading the topic (per-connection hub tracking for multi-tab correctness)
 		topicIDStr := strconv.Itoa(topicID)
-		userIDs := Websockets.MainHub.GetUserIDsOnPage("topic", topicIDStr)
+		userIDs := Services.SiteFor(db).Hub.GetUserIDsOnPage("topic", topicIDStr)
 
 		// Fetch full post data for WebSocket
 		fullPost, err := Services.GetPostById(int(postID), db, Features.IsCurrencyActive(db))
@@ -162,7 +120,7 @@ func RegisterCharacterEventHandlers() {
 				"data": fullPost,
 			}
 			for _, uid := range userIDs {
-				Websockets.MainHub.SendNotification(uid, notification)
+				Services.SiteFor(db).Hub.SendNotification(uid, notification)
 			}
 		}
 	})
@@ -188,7 +146,7 @@ func RegisterCharacterEventHandlers() {
 
 		tx, err := db.Begin()
 		if err != nil {
-			fmt.Printf("Error starting transaction for new character currency: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error starting transaction for new character currency: %v", err)
 			return
 		}
 		defer tx.Rollback()
@@ -198,7 +156,7 @@ func RegisterCharacterEventHandlers() {
 			event.UserID, amount, amount,
 		)
 		if err != nil {
-			fmt.Printf("Error awarding currency for new character: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error awarding currency for new character: %v", err)
 			return
 		}
 
@@ -208,17 +166,19 @@ func RegisterCharacterEventHandlers() {
 			event.UserID, Features.CurrencyTransactionIncome, amount, Features.CurrencyTransactionApproved, "currency_income_new_character", metadataJSON,
 		)
 		if err != nil {
-			fmt.Printf("Error recording currency transaction for new character: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error recording currency transaction for new character: %v", err)
 			return
 		}
 
 		if err := tx.Commit(); err != nil {
-			fmt.Printf("Error committing currency award for new character: %v\n", err)
+			Logging.Errorf(Services.InstanceOf(db), "Error committing currency award for new character: %v", err)
 			return
 		}
 
 		var newTotal int
-		_ = db.QueryRow("SELECT amount FROM currency_user_account WHERE user_id = ?", event.UserID).Scan(&newTotal)
+		if err := db.QueryRow("SELECT amount FROM currency_user_account WHERE user_id = ?", event.UserID).Scan(&newTotal); err != nil {
+			Services.LogDBError(db, "querying currency_user_account", err)
+		}
 
 		Events.Publish(db, Events.NotificationCreated, Events.NotificationEvent{
 			UserID:  event.UserID,
@@ -255,4 +215,82 @@ func RegisterCharacterEventHandlers() {
 		}
 		Services.NotifyUserRefresh(event.UserID, db)
 	})
+}
+
+// DeactivateTwoPersonEpisodes inactivates every active episode in which the character is one of exactly
+// two participants, logs each change in topic_activity_log (game stats and the absence timer read it)
+// and publishes EpisodeStatusChanged, plus TopicStatusChanged for topics that were not already inactive.
+func DeactivateTwoPersonEpisodes(db *sql.DB, characterID int) error {
+	rows, err := db.Query(`
+		SELECT eb.id, eb.topic_id, t.subforum_id, t.status
+		FROM episode_base eb
+		JOIN topics t ON t.id = eb.topic_id
+		WHERE eb.episode_status = ?
+		  AND EXISTS (
+		      SELECT 1 FROM episode_character ec
+		      WHERE ec.episode_id = eb.id AND ec.character_id = ?
+		  )
+		  AND (SELECT COUNT(*) FROM episode_character ec2 WHERE ec2.episode_id = eb.id) = 2`,
+		Entities.ActiveEpisode, characterID,
+	)
+	if err != nil {
+		return fmt.Errorf("querying two-person episodes of character %d: %w", characterID, err)
+	}
+	var episodes []twoPersonEpisode
+	for rows.Next() {
+		var ep twoPersonEpisode
+		if err := rows.Scan(&ep.id, &ep.topicID, &ep.subforumID, &ep.oldTopicStatus); err != nil {
+			rows.Close()
+			return fmt.Errorf("reading two-person episodes of character %d: %w", characterID, err)
+		}
+		episodes = append(episodes, ep)
+	}
+	rows.Close()
+
+	for _, ep := range episodes {
+		if err := deactivateEpisode(db, ep); err != nil {
+			Logging.Errorf(Services.InstanceOf(db), "Error deactivating episode %d: %v", ep.id, err)
+			continue
+		}
+		Events.Publish(db, Events.EpisodeStatusChanged, Events.EpisodeStatusChangedEvent{
+			EpisodeID:  ep.id,
+			TopicID:    ep.topicID,
+			SubforumID: ep.subforumID,
+			OldStatus:  Entities.ActiveEpisode,
+			NewStatus:  Entities.InactiveEpisode,
+		})
+		if ep.oldTopicStatus != int(Entities.InactiveTopic) {
+			Events.Publish(db, Events.TopicStatusChanged, Events.TopicStatusChangedEvent{
+				TopicID:    ep.topicID,
+				SubforumID: ep.subforumID,
+				OldStatus:  ep.oldTopicStatus,
+				NewStatus:  int(Entities.InactiveTopic),
+			})
+		}
+	}
+	return nil
+}
+
+type twoPersonEpisode struct {
+	id             int
+	topicID        int64
+	subforumID     int
+	oldTopicStatus int
+}
+
+func deactivateEpisode(db *sql.DB, ep twoPersonEpisode) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("starting transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec("UPDATE episode_base SET episode_status = ? WHERE id = ?", Entities.InactiveEpisode, ep.id); err != nil {
+		return fmt.Errorf("updating episode status: %w", err)
+	}
+	if _, err := tx.Exec("UPDATE topics SET status = ? WHERE id = ?", Entities.InactiveTopic, ep.topicID); err != nil {
+		return fmt.Errorf("updating topic %d status: %w", ep.topicID, err)
+	}
+	Services.AddTopicActivityLog(tx, 0, ep.topicID, "episode_status_changed", int(Entities.ActiveEpisode), int(Entities.InactiveEpisode))
+	return tx.Commit()
 }

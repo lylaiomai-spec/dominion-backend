@@ -4,11 +4,11 @@ import (
 	"context"
 	"cuento-backend/src/Entities"
 	"cuento-backend/src/Events"
+	"cuento-backend/src/Logging"
 	"cuento-backend/src/Services"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 )
@@ -70,9 +70,10 @@ type digestPost struct {
 }
 
 func executeGameDigestTask(db *sql.DB, taskID int) {
-	ctx := context.Background()
+	// AI tools read the database of the site in ctx.
+	ctx := Services.WithSite(context.Background(), Services.SiteFor(db))
 
-	client, err := getActivePool().ClientForMinSize(Entities.AIModelSizeMedium, Entities.AIModelTypeText)
+	client, err := getActivePool(db).ClientForMinSize(Entities.AIModelSizeMedium, Entities.AIModelTypeText)
 	if err != nil {
 		markFailed(db, taskID, 0, "no AI model available: "+err.Error())
 		return
@@ -115,7 +116,9 @@ func executeGameDigestTask(db *sql.DB, taskID int) {
 		return
 	}
 	if len(episodes) == 0 {
-		_, _ = db.Exec(`UPDATE ai_task_queue SET status = 'done', date_completed = NOW() WHERE id = ?`, taskID)
+		if _, err := db.Exec(`UPDATE ai_task_queue SET status = 'done', date_completed = NOW() WHERE id = ?`, taskID); err != nil {
+			Services.LogDBError(db, "updating ai_task_queue", err)
+		}
 		return
 	}
 
@@ -125,7 +128,7 @@ func executeGameDigestTask(db *sql.DB, taskID int) {
 		ep := &episodes[i]
 		section, err := generateEpisodeDigestSection(ctx, ep, config.Language, client)
 		if err != nil {
-			log.Printf("game_digest: episode %d: %v", ep.EpisodeID, err)
+			Logging.Errorf(Services.InstanceOf(db), "game_digest: episode %d: %v", ep.EpisodeID, err)
 			continue
 		}
 		sections = append(sections, section)
@@ -133,7 +136,9 @@ func executeGameDigestTask(db *sql.DB, taskID int) {
 	}
 
 	if len(sections) == 0 {
-		_, _ = db.Exec(`UPDATE ai_task_queue SET status = 'done', date_completed = NOW() WHERE id = ?`, taskID)
+		if _, err := db.Exec(`UPDATE ai_task_queue SET status = 'done', date_completed = NOW() WHERE id = ?`, taskID); err != nil {
+			Services.LogDBError(db, "updating ai_task_queue", err)
+		}
 		return
 	}
 
@@ -147,7 +152,9 @@ func executeGameDigestTask(db *sql.DB, taskID int) {
 		if err == nil {
 			postID, _ := res.LastInsertId()
 			var subforumID int
-			_ = db.QueryRow(`SELECT subforum_id FROM topics WHERE id = ?`, *config.TargetTopicID).Scan(&subforumID)
+			if err := db.QueryRow(`SELECT subforum_id FROM topics WHERE id = ?`, *config.TargetTopicID).Scan(&subforumID); err != nil {
+				Services.LogDBError(db, "querying topics", err)
+			}
 			if fullPost, err := Services.GetPostById(int(postID), db, false); err == nil {
 				Events.Publish(db, Events.PostCreated, Events.PostCreatedEvent{
 					Type:       "post_created",
@@ -159,7 +166,9 @@ func executeGameDigestTask(db *sql.DB, taskID int) {
 		}
 	}
 
-	_, _ = db.Exec(`UPDATE ai_task_queue SET status = 'done', date_completed = NOW() WHERE id = ?`, taskID)
+	if _, err := db.Exec(`UPDATE ai_task_queue SET status = 'done', date_completed = NOW() WHERE id = ?`, taskID); err != nil {
+		Services.LogDBError(db, "updating ai_task_queue", err)
+	}
 }
 
 // findDigestEpisodes returns all episode topics that have new posts since `since`,
@@ -279,10 +288,12 @@ func loadNewPosts(db *sql.DB, topicID int64, since time.Time) []digestPost {
 
 func loadDigestContext(db *sql.DB, implementationID int, topicID int64) string {
 	var ctx sql.NullString
-	_ = db.QueryRow(
+	if err := db.QueryRow(
 		`SELECT context_text FROM game_digest_context WHERE implementation_id = ? AND topic_id = ?`,
 		implementationID, topicID,
-	).Scan(&ctx)
+	).Scan(&ctx); err != nil {
+		Services.LogDBError(db, "querying game_digest_context", err)
+	}
 	if ctx.Valid {
 		return ctx.String
 	}
@@ -290,12 +301,14 @@ func loadDigestContext(db *sql.DB, implementationID int, topicID int64) string {
 }
 
 func updateDigestContext(db *sql.DB, implementationID int, topicID int64, contextText string) {
-	_, _ = db.Exec(`
+	if _, err := db.Exec(`
 		INSERT INTO game_digest_context (implementation_id, topic_id, context_text, date_updated)
 		VALUES (?, ?, ?, NOW())
 		ON DUPLICATE KEY UPDATE context_text = VALUES(context_text), date_updated = NOW()`,
 		implementationID, topicID, contextText,
-	)
+	); err != nil {
+		Services.LogDBError(db, "inserting into game_digest_context", err)
+	}
 }
 
 // generateEpisodeDigestSection calls the AI to produce one BB-tagged digest section for an episode.
